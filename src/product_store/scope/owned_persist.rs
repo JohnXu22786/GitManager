@@ -1984,6 +1984,7 @@ macro_rules! reconstruct_body {
         initializations: BTreeMap::new(),
     };
     let mut previous_revision = None;
+    let mut initialization_index = 0;
     for receipt in &$state.adoptions {
         if receipt.version != OWNED_SCOPE_VERSION
             || !revisions.insert(receipt.revision)
@@ -2015,6 +2016,14 @@ macro_rules! reconstruct_body {
             .iter()
             .find(|r| &r.$layer == id)
             .ok_or_else(|| err("committed initialization missing"))?;
+        if receipt.initialization.is_some() {
+            if $state.initializations.get(initialization_index) != Some($init) {
+                return Err(err(
+                    "owned initialization credentials are not in adoption order",
+                ));
+            }
+            initialization_index += 1;
+        }
         let adoption = linked($snapshot, &$manifest.operation, receipt.revision)?;
         let after = $graphs
             .after
@@ -2152,6 +2161,11 @@ $($transition_slot)*
             output: $manifest.output.clone(),
             adoption_revision: receipt.revision,
         });
+    }
+    if initialization_index != $state.initializations.len() {
+        return Err(err(
+            "owned initialization credentials do not match committed adoption order",
+        ));
     }
     let mut recordings = BTreeSet::new();
     for $proof in $state.rehearsals.values() {

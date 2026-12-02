@@ -85,6 +85,7 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     assert!(matches!(&committed.scope, ScopeEnvelope::OwnedV2(state) if !state.layers.is_empty()));
 
     let before = store.load().unwrap();
+    let first_owned = before.owned_scope().unwrap().clone();
     // A new independent layer is authored on the exact active output of the
     // committed predecessor. The next compiler must carry its protected
     // metadata and behavior forward while adding this layer's own gates.
@@ -170,8 +171,40 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
         .prepare_owned_choice(&store, continuation.clone(), choice, scenes, "owned-continuation")
         .unwrap();
     let committed = owned_recovery_fixture::engine(&store).adopt(&store, &decision).unwrap();
-    assert!(matches!(&committed.scope, ScopeEnvelope::OwnedV2(state) if state.layers.len() == 2));
+    let ScopeEnvelope::OwnedV2(second_owned) = &committed.scope else {
+        panic!("expected cumulative OwnedV2 state");
+    };
+    assert_eq!(second_owned.layers.len(), 2);
+    for (id, layer) in &first_owned.layers {
+        assert_eq!(second_owned.layers.get(id), Some(layer), "second-layer adoption must preserve the first layer's stored metadata and behavior");
+    }
+    assert_eq!(
+        &second_owned.initializations[..first_owned.initializations.len()],
+        first_owned.initializations.as_slice(),
+        "second-layer adoption must preserve the first layer's initialization credential",
+    );
+    for (id, composition) in &first_owned.compositions {
+        assert_eq!(second_owned.compositions.get(id), Some(composition), "second-layer adoption must retain the first cumulative recipe");
+    }
+    assert_eq!(
+        &second_owned.adoptions[..first_owned.adoptions.len()],
+        first_owned.adoptions.as_slice(),
+        "second-layer adoption must preserve the first adoption receipt",
+    );
     assert_eq!(store.load().unwrap(), committed);
+
+    // Initialization receipts are positional credentials for their adoption
+    // epochs. Reordering them must not preserve authority merely because each
+    // receipt still names a valid layer.
+    let mut reordered_initializations = committed.clone();
+    let ScopeEnvelope::OwnedV2(reordered) = &mut reordered_initializations.scope else {
+        unreachable!("committed snapshot was checked as OwnedV2 above");
+    };
+    reordered.initializations.swap(0, 1);
+    assert!(
+        reordered_initializations.validate().is_err(),
+        "cold reconstruction must reject initialization credentials in the wrong adoption order"
+    );
 
     // Refuse a reused operation ID atomically, and prove first-layer and
     // cumulative-manifest tampering is rejected before continuation admission.
@@ -229,9 +262,16 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
         .unwrap()
         .store;
     assert_eq!(recovered.load().unwrap(), committed);
+    let original_member_key = owned_recovery_fixture::member_key(&committed);
     owned_recovery_fixture::add(&recovered, "post-recovery-add", "cold-reopen-job");
     let applied = recovered.load().unwrap();
     assert!(matches!(&applied.scope, ScopeEnvelope::OwnedV2(state) if state.layers.len() == 2));
+    owned_recovery_fixture::assert_member(&applied, "cold-reopen-job", &original_member_key, true);
+    assert_eq!(
+        applied.data.events.last().unwrap().program,
+        applied.program().unwrap().artifact.program_digest,
+        "the restored cumulative executable must produce the new event"
+    );
     assert_eq!(
         product_backup::open_verified(&recovery.path().join("recovered"), None)
             .unwrap()
