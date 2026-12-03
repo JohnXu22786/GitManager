@@ -2105,16 +2105,8 @@ $($initial_slot)*
                             next_recipe.seed(), next_recipe.basis().clock_day,
                             next_recipe.basis().revision,
                         );
-                        // Only this reconstruction activation established the complete
-                        // interval before its immutable successor was constructed. No
-                        // caller-selected index/flag or exported skip capability exists.
-                        if $meter.reconstruction_default_window()? {
-                            $meter.charge(0)?;
-                            $meter.charge(0)?;
-                        } else {
-                            owned_epoch::validate_interval($snapshot, $tail_recipe, $tail_epoch.adoption_revision,
-                                endpoint_revision, endpoint, endpoint_day, $meter)?;
-                        }
+                        owned_epoch::validate_interval($snapshot, $tail_recipe, $tail_epoch.adoption_revision,
+                            endpoint_revision, endpoint, endpoint_day, $meter)?;
                     } else {
                         // Ordinary tails stay native; the selected slot can discharge
                         // only its exact completed first Initial interval.
@@ -2406,16 +2398,8 @@ $($prospective_arc)*
                         next_recipe.seed(), next_recipe.basis().clock_day,
                         next_recipe.basis().revision,
                     );
-                    // Only this reconstruction activation established the complete
-                    // interval before its immutable successor was constructed. No
-                    // caller-selected index/flag or exported skip capability exists.
-                    if $meter.reconstruction_default_window()? {
-                        $meter.charge(0)?;
-                        $meter.charge(0)?;
-                    } else {
-                        owned_epoch::validate_interval($snapshot, $tail_recipe, $tail_epoch.adoption_revision,
-                            endpoint_revision, endpoint, endpoint_day, $meter)?;
-                    }
+                    owned_epoch::validate_interval($snapshot, $tail_recipe, $tail_epoch.adoption_revision,
+                        endpoint_revision, endpoint, endpoint_day, $meter)?;
                 } else {
                     // Ordinary tails stay native; the selected slot can discharge
                     // only its exact completed first Initial interval.
@@ -3854,6 +3838,20 @@ impl ProjectSnapshot {
             .unwrap()
             .revision = old_revision;
         validate_revision_ownership(&swapped).unwrap();
+        let mut reconstruction_meter = ProofMeter::new(
+            ProofBudget::default(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let reconstruction_error = match reconstruct(&swapped, &mut reconstruction_meter) {
+            Ok(_) => panic!("default reconstruction accepted swapped historical receipts"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&reconstruction_error, StoreError::Invalid(message)
+                if message == "Common factual admission: owned producer epoch: event is outside its actual producer operation interval"),
+            "{reconstruction_error}"
+        );
         let error = owned_epoch::validate_interval(
             &swapped,
             recipe,
