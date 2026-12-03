@@ -1673,7 +1673,7 @@ mod tests {
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
-                .starts_with("current-binary.update.")
+                .starts_with(".gitmanager-update.")
         }));
         assert!(!launch_marker.exists(), "old executable must not be relaunched");
     }
