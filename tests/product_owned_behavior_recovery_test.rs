@@ -208,7 +208,10 @@ fn all_policy_count_current_data_survives_evolution_withdrawal_and_fresh_recover
     assert_eq!(store.load().unwrap(), before_inactive);
     let change = engine(&store).prepare_owned_implementation_evolution(&store, prepared, "evolve-inactive").unwrap();
     assert_eq!(store.load().unwrap(), before_inactive);
-    let inactive_evolved = engine(&store).adopt(&store, &change).unwrap();
+    let diagnostic = product_store::scope::adoption_diagnostic::start();
+    let inactive_evolved_result = engine(&store).adopt(&store, &change);
+    drop(diagnostic);
+    let inactive_evolved = inactive_evolved_result.unwrap();
     assert_transition(&before_inactive, &inactive_evolved, "evolve-inactive", ScopeTransition::Evolution, false);
     assert_eq!(inactive_evolved.decisions, expected_graph);
     assert_eq!(witnesses(&store), original_witnesses);
