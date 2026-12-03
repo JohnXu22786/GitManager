@@ -2394,12 +2394,21 @@ $($prospective_arc)*
                 if let Some(next) = registry.epochs.get($tail_index + 1) {
                     let next_recipe = registry.recipes.get(&next.output)
                         .ok_or_else(|| err("next producer missing"))?;
-                    let (endpoint, endpoint_day, endpoint_revision) = (
-                        next_recipe.seed(), next_recipe.basis().clock_day,
-                        next_recipe.basis().revision,
-                    );
-                    owned_epoch::validate_interval($snapshot, $tail_recipe, $tail_epoch.adoption_revision,
-                        endpoint_revision, endpoint, endpoint_day, $meter)?;
+                    if matches!(next_recipe, OwnedExecutionRecipe::Transition(_)) {
+                        // A transition successor authenticated this exact
+                        // interval as the native tail of its historical basis
+                        // before its recipe was added to the registry.
+                    } else {
+                        // A new layer adoption has no transition-prefix
+                        // pass, so authenticate its predecessor interval here.
+                        let (endpoint, endpoint_day, endpoint_revision) = (
+                            next_recipe.seed(), next_recipe.basis().clock_day,
+                            next_recipe.basis().revision,
+                        );
+                        owned_epoch::validate_interval($snapshot, $tail_recipe,
+                            $tail_epoch.adoption_revision, endpoint_revision,
+                            endpoint, endpoint_day, $meter)?;
+                    }
                 } else {
                     // Ordinary tails stay native; the selected slot can discharge
                     // only its exact completed first Initial interval.
