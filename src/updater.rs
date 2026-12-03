@@ -384,10 +384,15 @@ fn unix_self_update_script(new_binary: &Path, current_binary: &Path) -> Result<S
     script.push_str(&shell_path_assignment("new_binary", new_binary));
     script.push_str(&format!(
         r#"sleep 2
-update_temp=$(mktemp "${{current_binary}}.update.XXXXXX") || {{
+case "$current_binary" in
+    */*) update_dir=${{current_binary%/*}}; [ -n "$update_dir" ] || update_dir=/ ;;
+    *) update_dir=. ;;
+esac
+update_name=$(cd "$update_dir" && mktemp .gitmanager-update.XXXXXX) || {{
     printf '%s\n' 'Git Manager update failed: could not stage executable; downloaded update retained.' >&2
     exit 1
 }}
+update_temp=$update_dir/$update_name
 if ! cp -f "$new_binary" "$update_temp"; then
     printf '%s\n' 'Git Manager update failed: could not copy executable; downloaded update retained.' >&2
     rm -f "$update_temp"
