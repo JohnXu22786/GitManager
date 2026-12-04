@@ -123,6 +123,19 @@ pub(crate) fn verify_snapshot_with_archive(
     }
 }
 
+pub(crate) fn verify_appended_transition_with_archive(
+    current: &ProjectSnapshot,
+    candidate: &ProjectSnapshot,
+    registry: owned_persist::ReconstructedOwned,
+    execution: Arc<VerifiedOwnedTransitionExecution>,
+    compatibility: &crate::product_contract::CompatibilityReport,
+    meter: &mut ProofMeter,
+) -> Result<ValidatedOwnedRegistry> {
+    Ok(ValidatedOwnedRegistry(Arc::new(owned_persist::append_verified_transition(
+        current, candidate, registry, execution, compatibility, meter,
+    )?)))
+}
+
 pub(crate) fn check_retained_transition_policies_with_archive<C>(
     snapshot: &ProjectSnapshot,
     archive: &ValidatedOwnedArchive<'_>,

@@ -1902,6 +1902,97 @@ pub(super) fn reconstruct(
     meter.charge(RegistryOnly::FRAME_PAYMENT)?;
     reconstruct_with(snapshot, meter, RegistryOnly, None)
 }
+
+// The locked writer has just authenticated the old complete registry and the
+// exact new transition. Bind that proof to its one controlled snapshot append
+// instead of replaying every old interval again during candidate admission.
+pub(super) fn append_verified_transition(
+    current: &ProjectSnapshot,
+    candidate: &ProjectSnapshot,
+    mut registry: ReconstructedOwned,
+    execution: Arc<VerifiedOwnedTransitionExecution>,
+    compatibility: &CompatibilityReport,
+    meter: &mut ProofMeter,
+) -> Result<ReconstructedOwned> {
+    registry.check_snapshot(current)?;
+    meter.charge(64)?;
+    let data_bytes = canonical_bytes(&current.data)?;
+    meter.charge(data_bytes.len() as u64)?;
+    meter.charge(current.programs.len() as u64)?;
+    let target_retained = current.programs.iter().any(|program| program == execution.target());
+    let expected_program_count = current.programs.len() + usize::from(!target_retained);
+    if candidate.revision != current.revision.checked_add(1).ok_or_else(|| err("transition revision overflow"))?
+        || candidate.data != current.data
+        || candidate.session != current.session
+        || candidate.clock_day != current.clock_day
+        || candidate.artifacts != current.artifacts
+        || execution.current() != current
+        || candidate.programs.len() != expected_program_count
+        || current.programs.iter().any(|program| !candidate.programs.contains(program))
+        || candidate.programs.iter().any(|program| !current.programs.contains(program) && program != execution.target())
+        || candidate.active_revision != execution.manifest.output
+        || candidate.program()? != execution.target()
+    {
+        return Err(err("candidate differs from the authenticated owned transition"));
+    }
+    let old_scope = current.owned_scope()?;
+    let next_scope = candidate.owned_scope()?;
+    let manifest = &execution.manifest;
+    let composition_id = manifest.identity()?;
+    let old_adoptions = old_scope.adoptions.len();
+    let old_compositions = old_scope.compositions.len();
+    meter.charge((old_adoptions as u64).saturating_add(old_compositions as u64))?;
+    if next_scope.version != old_scope.version
+        || next_scope.layers != old_scope.layers
+        || next_scope.initializations != old_scope.initializations
+        || next_scope.rehearsals != old_scope.rehearsals
+        || next_scope.correspondences != old_scope.correspondences
+        || next_scope.adoptions.len() != old_adoptions + 1
+        || next_scope.adoptions[..old_adoptions] != old_scope.adoptions
+        || next_scope.compositions.len() != old_compositions + 1
+        || old_scope.compositions.iter().any(|(id, old)| next_scope.compositions.get(id) != Some(old))
+        || next_scope.compositions.get(&composition_id) != Some(manifest)
+    {
+        return Err(err("candidate owned metadata is not one exact transition append"));
+    }
+    let owned_adoption = next_scope.adoptions.last().ok_or_else(|| err("appended owned adoption is missing"))?;
+    let ordinary = candidate.adoptions.last().ok_or_else(|| err("appended ordinary adoption is missing"))?;
+    let operation = candidate.operations.get(&manifest.operation).ok_or_else(|| err("appended transition operation receipt is missing"))?;
+    let request = owned_wire::transition_request(&ordinary.plan, &candidate.decisions, manifest)?;
+    meter.charge(request.as_str().len() as u64)?;
+    if candidate.adoptions.len() != current.adoptions.len() + 1
+        || candidate.adoptions[..current.adoptions.len()] != current.adoptions
+        || candidate.operations.len() != current.operations.len() + 1
+        || current.operations.iter().any(|(id, old)| candidate.operations.get(id) != Some(old))
+        || ordinary.previous != current.active_revision
+        || ordinary.active != manifest.output
+        || ordinary.revision != candidate.revision
+        || ordinary.plan.id != manifest.operation
+        || operation.operation != manifest.operation
+        || operation.request != request
+        || operation.revision != candidate.revision
+        || owned_adoption.version != OWNED_SCOPE_VERSION
+        || !owned_adoption.decisions.is_empty()
+        || owned_adoption.plan != ordinary.plan.identity()?
+        || owned_adoption.composition != composition_id
+        || owned_adoption.initialization.is_some()
+        || owned_adoption.initialized_compatibility != *compatibility
+        || owned_adoption.revision != candidate.revision
+    {
+        return Err(err("appended transition receipts do not bind the regenerated recipe"));
+    }
+    let output = manifest.output.clone();
+    if registry.recipes.insert(output.clone(), OwnedExecutionRecipe::Transition(execution.clone())).is_some()
+        || registry.manifests.insert(output.clone(), manifest.clone()).is_some()
+        || registry.initializations.insert(output.clone(), execution.initialization.clone()).is_some()
+    {
+        return Err(err("appended transition duplicates a retained executable"));
+    }
+    registry.epochs.push(OwnedProducerEpoch { output, adoption_revision: candidate.revision });
+    registry.snapshot = canonical_digest(IdentityDomain::Data, candidate)?;
+    Ok(registry)
+}
+
 pub(super) fn validate_with_applied_transition(
     snapshot: &ProjectSnapshot,
     evidence: &owned_replay::AppliedTransitionEvidence<'_>,

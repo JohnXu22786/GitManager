@@ -403,7 +403,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                 &change.prepared,
                 &change.decisions,
                 self.runtime.cancellation_token(),
-                |current, fresh, next, plan, candidate, check, archive_policy, validated_candidate| {
+                |current, fresh, next, plan, candidate, check, archive_policy, candidate_registry, validated_candidate| {
                     #[cfg(test)]
                     crate::product_store::scope::adoption_diagnostic::phase(
                         crate::product_store::scope::adoption_diagnostic::Phase::CallbackBinding,
@@ -439,8 +439,12 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                             IntentArchive::new(store.clone())
                                 .export_for_locked_withdrawal(candidate, capsule)?;
                         } else {
+                            let registry = candidate_registry.ok_or_else(|| StoreError::Invalid(
+                                "owned transition candidate lacks its verified registry".into(),
+                            ))?;
+                            let archive = crate::product_store::scope::validated_archive(candidate, registry.clone());
                             let (_, validated) = IntentArchive::new(store.clone())
-                                .export_for_validated_with_snapshot(candidate, None)?;
+                                .export_for_validated_with_snapshot(candidate, Some(&archive))?;
                             *validated_candidate = validated;
                         }
                         ])

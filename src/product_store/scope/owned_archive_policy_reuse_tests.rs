@@ -190,7 +190,7 @@ impl ProductStore {
         let pointer = self.root.read_and_sync("CURRENT", MAX_STORE_BYTES).unwrap();
         let mut prefix = None;
         let result = self.adopt_owned_transition_verified(current.revision, prepared, adoption, graph, None,
-            |_, _, _, _, _, check, capsule, _validated_candidate| {
+            |_, _, _, _, _, check, capsule, _candidate_registry, _validated_candidate| {
                 assert!(capsule.is_some());
                 prefix = Some(prepared.budget.units - check.meter.remaining_units_for_test());
                 Err(StoreError::Invalid(SENTINEL.into()))
@@ -202,7 +202,7 @@ impl ProductStore {
             bounded.budget.units = prefix - 1 + extra;
             let mut reached = false;
             let result = self.adopt_owned_transition_verified(current.revision, &bounded, adoption, graph, None,
-                |_, _, _, _, _, check, capsule, _validated_candidate| {
+                |_, _, _, _, _, check, capsule, _candidate_registry, _validated_candidate| {
                     reached = true;
                     assert!(capsule.is_some());
                     assert_eq!(check.meter.remaining_units_for_test(), 0);

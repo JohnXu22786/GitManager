@@ -721,6 +721,7 @@ impl ProductStore {
             &ProjectSnapshot,
             &mut OwnedPolicyCheck<'gate>,
             Option<&LockedArchivePolicy<'gate>>,
+            Option<&ValidatedOwnedRegistry>,
             &mut Option<ValidatedOwnedSnapshot>,
         ) -> Result<()>,
         V: Fn(&ProjectSnapshot) -> Result<()>,
@@ -842,14 +843,25 @@ impl ProductStore {
         // Prepay both Some and None transports, errors and callback cleanup.
         meter.charge(LOCKED_ARCHIVE_TRANSPORT_PAYMENT)?;
         {
+            let (registry, candidate_registry) = if fresh.is_withdrawal() {
+                (Some(registry), None)
+            } else {
+                let candidate_registry = super::verify_appended_transition_with_archive(
+                    &current, &next, registry, fresh.execution.clone(), &fresh.compatibility, &mut meter,
+                )?;
+                (None, Some(candidate_registry))
+            };
             let archive_policy = if fresh.is_withdrawal() {
-                Some(LockedArchivePolicy { registry: &registry, execution: &fresh.execution })
+                Some(LockedArchivePolicy {
+                    registry: registry.as_ref().expect("withdrawal registry is retained"),
+                    execution: &fresh.execution,
+                })
             } else {
                 None
             };
             let mut check = OwnedPolicyCheck {
                 execution: &fresh.execution,
-                registry: Some(&registry),
+                registry: registry.as_ref(),
                 meter: &mut meter,
             };
             verify(
@@ -860,10 +872,10 @@ impl ProductStore {
                 &next,
                 &mut check,
                 archive_policy.as_ref(),
+                candidate_registry.as_ref(),
                 validated_candidate,
             )?;
         }
-        drop(registry);
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::NextValidate);
         match validated_candidate.take() {

@@ -611,7 +611,7 @@ fn adopt_component(
             &adoption,
             &current.decisions,
             None,
-            |before, fresh, graph, _plan, next, gate, _archive_policy, _validated_candidate| {
+            |before, fresh, graph, _plan, next, gate, _archive_policy, _candidate_registry, _validated_candidate| {
                 adoption_calls += 1;
                 assert_eq!(before, &current);
                 assert_eq!(fresh.seed(), &current.data);

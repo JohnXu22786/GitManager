@@ -98,7 +98,7 @@ impl DecisionEngine<LocalRuntime> {
         self.with_owned_transition(context.clone(), || {
         result = Some(store.adopt_owned_transition_verified(change.revision, &prepared,
             &change.prepared, &change.decisions, secondary.clone(),
-            |current, fresh, next, plan, candidate, check, capsule, _validated_candidate| {
+            |current, fresh, next, plan, candidate, check, capsule, _candidate_registry, _validated_candidate| {
                 reached = true;
                 let capsule = capsule.expect("actual locked writer");
                 if *variant == "clipped-profile" {
