@@ -1910,7 +1910,7 @@ pub(super) fn reconstruct(
 pub(super) fn append_verified_transition(
     current: &ProjectSnapshot,
     candidate: &ProjectSnapshot,
-    mut registry: ReconstructedOwned,
+    registry: &ReconstructedOwned,
     execution: Arc<VerifiedOwnedTransitionExecution>,
     compatibility: &CompatibilityReport,
     meter: &mut ProofMeter,
@@ -1920,6 +1920,14 @@ pub(super) fn append_verified_transition(
     meter.charge(64)?;
     let data_bytes = canonical_bytes(&current.data)?;
     meter.charge(data_bytes.len() as u64)?;
+    let retained_bytes = canonical_bytes(&registry.manifests)?.len()
+        .saturating_add(canonical_bytes(&registry.initializations)?.len());
+    meter.charge(retained_bytes as u64)?;
+    let shared_entries = registry.recipes.len()
+        .saturating_add(registry.proofs.len())
+        .saturating_add(registry.epochs.len());
+    meter.charge((shared_entries as u64).saturating_mul(64))?;
+    let mut registry = registry.clone();
     meter.charge(current.programs.len() as u64)?;
     meter.charge(3)?;
     let mut expected_programs = current.programs.clone();

@@ -856,7 +856,7 @@ impl ProductStore {
                 (Some(current_registry.as_ref()), None)
             } else {
                 let candidate_registry = super::verify_appended_transition_with_archive(
-                    &current, &next, (**current_registry).clone(), fresh.execution.clone(), &fresh.compatibility, &mut meter,
+                    &current, &next, current_registry.as_ref(), fresh.execution.clone(), &fresh.compatibility, &mut meter,
                 )?;
                 (None, Some(candidate_registry))
             };
