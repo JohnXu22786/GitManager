@@ -184,7 +184,7 @@ fn failed_new_slot_preserves_contents_capacity_and_owned_drops() {
     let first = map.try_insert(key("new", 2, &new_keys), vec![Tracked(&new_values), Tracked(&new_values)], &mut cx).err().unwrap();
     assert_eq!(first.kind, Kind::Injected);
     assert_eq!(first.site, Site::OrderedMap);
-    assert_eq!(first.requested_bytes, Some((cap + 1) * std::mem::size_of::<(Key<'_>, Vec<Tracked<'_>>)>())); 
+    assert_eq!(first.requested_bytes, Some((cap + 1) * std::mem::size_of::<(Key<'_>, Vec<Tracked<'_>>)>()));
     assert_eq!((map.len(), map.capacity()), (cap, cap));
     assert_eq!(map.get_key_value("old").unwrap().0 as *const Key<'_>, ptr);
     assert!(map.get("new").is_none());

@@ -336,7 +336,7 @@ macro_rules! closed_continuation_body {
             proofs,
             markers,
         })
-    
+
     }};
 }
 impl ClosedContinuationRules {

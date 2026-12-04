@@ -1919,18 +1919,29 @@ pub(super) fn append_verified_transition(
     meter.charge(64)?;
     let data_bytes = canonical_bytes(&current.data)?;
     meter.charge(data_bytes.len() as u64)?;
-    meter.charge(current.programs.len() as u64)?;
-    let target_retained = current.programs.iter().any(|program| program == execution.target());
-    let expected_program_count = current.programs.len() + usize::from(!target_retained);
+    meter.charge((current.programs.len() as u64).saturating_mul(3))?;
+    meter.charge(3)?;
+    let mut expected_programs = current.programs.clone();
+    for program in [
+        execution.continuation.before(),
+        execution.continuation.after(),
+        execution.target(),
+    ] {
+        let id = revision(program)?;
+        if !expected_programs
+            .iter()
+            .any(|retained| revision(retained).ok().as_ref() == Some(&id))
+        {
+            expected_programs.push(program.clone());
+        }
+    }
     if candidate.revision != current.revision.checked_add(1).ok_or_else(|| err("transition revision overflow"))?
         || candidate.data != current.data
         || candidate.session != current.session
         || candidate.clock_day != current.clock_day
         || candidate.artifacts != current.artifacts
         || execution.current() != current
-        || candidate.programs.len() != expected_program_count
-        || current.programs.iter().any(|program| !candidate.programs.contains(program))
-        || candidate.programs.iter().any(|program| !current.programs.contains(program) && program != execution.target())
+        || candidate.programs != expected_programs
         || candidate.active_revision != execution.manifest.output
         || candidate.program()? != execution.target()
     {
