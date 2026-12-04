@@ -262,6 +262,32 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
         .unwrap()
         .store;
     assert_eq!(recovered.load().unwrap(), committed);
+    // Fail every allocation admitted by the real OwnedV2 ProductStore
+    // reconstruction path. A refusal must leave the persisted pointer intact,
+    // and a fresh attempt must still reconstruct the exact cumulative history.
+    let current_path = recovery.path().join("recovered").join("CURRENT");
+    let current_before = std::fs::read(&current_path).unwrap();
+    let mut baseline = product_alloc::AllocationContext::new();
+    assert_eq!(
+        recovered.load_with_allocation_context(&mut baseline).unwrap(),
+        committed,
+    );
+    let growths = baseline.growth_requests();
+    assert!(growths > 0);
+    for nth in 1..=growths {
+        let mut failing = product_alloc::AllocationContext::fail_nth_growth(
+            std::num::NonZeroUsize::new(nth).unwrap(),
+            true,
+        );
+        assert!(matches!(
+            recovered.load_with_allocation_context(&mut failing),
+            Err(product_store::StoreError::PointerCodec(
+                product_store::PointerCodecFailure::Allocation(failure)
+            )) if failure.kind == product_alloc::AllocationFailureKind::Injected
+        ), "allocation growth {nth}/{growths}");
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+        assert_eq!(recovered.load().unwrap(), committed);
+    }
     let original_member_key = owned_recovery_fixture::member_key(&committed);
     owned_recovery_fixture::add(&recovered, "post-recovery-add", "cold-reopen-job");
     let applied = recovered.load().unwrap();
