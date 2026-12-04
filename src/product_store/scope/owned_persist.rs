@@ -1915,6 +1915,7 @@ pub(super) fn append_verified_transition(
     meter: &mut ProofMeter,
 ) -> Result<ReconstructedOwned> {
     registry.check_snapshot(current)?;
+    candidate.validate_container()?;
     meter.charge(64)?;
     let data_bytes = canonical_bytes(&current.data)?;
     meter.charge(data_bytes.len() as u64)?;
