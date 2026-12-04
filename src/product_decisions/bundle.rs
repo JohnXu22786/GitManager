@@ -338,9 +338,17 @@ fn validate_bundle_with_archive_token(
                 archive.registry(),
             ))
         } else {
+            #[cfg(test)]
+            crate::product_store::scope::adoption_diagnostic::phase(
+                crate::product_store::scope::adoption_diagnostic::Phase::ArchiveReconstruct,
+            );
             snapshot.validate_with_archive()?
         }
     }, [
+        #[cfg(test)]
+        crate::product_store::scope::adoption_diagnostic::phase(
+            crate::product_store::scope::adoption_diagnostic::Phase::ArchivePolicy,
+        );
         if let Some(archive) = archive {
             crate::product_store::scope::check_retained_transition_policies_with_archive(
                 snapshot, archive, |check, loan| {
