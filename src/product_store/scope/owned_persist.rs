@@ -1919,19 +1919,21 @@ pub(super) fn append_verified_transition(
     meter.charge(64)?;
     let data_bytes = canonical_bytes(&current.data)?;
     meter.charge(data_bytes.len() as u64)?;
-    meter.charge((current.programs.len() as u64).saturating_mul(3))?;
+    meter.charge(current.programs.len() as u64)?;
     meter.charge(3)?;
     let mut expected_programs = current.programs.clone();
+    let mut retained_revisions = current
+        .programs
+        .iter()
+        .map(revision)
+        .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()?;
     for program in [
         execution.continuation.before(),
         execution.continuation.after(),
         execution.target(),
     ] {
         let id = revision(program)?;
-        if !expected_programs
-            .iter()
-            .any(|retained| revision(retained).ok().as_ref() == Some(&id))
-        {
+        if retained_revisions.insert(id) {
             expected_programs.push(program.clone());
         }
     }
