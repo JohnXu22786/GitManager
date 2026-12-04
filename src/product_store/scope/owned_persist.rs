@@ -6,6 +6,7 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 pub(crate) use super::owned_epoch::VerifiedOwnedTransitionExecution;
 pub(super) use super::owned_epoch::{OwnedExecutionRecipe, OwnedProducerEpoch};
+#[derive(Clone)]
 pub(crate) struct ReconstructedOwned {
     pub snapshot: Digest,
     pub recipes: BTreeMap<Digest, OwnedExecutionRecipe>,

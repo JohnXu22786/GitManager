@@ -457,6 +457,7 @@ impl OwnedPolicyCheck<'_> {
 #[derive(Clone)]
 pub struct PreparedOwnedTransitionV2 {
     pub(super) execution: Arc<VerifiedOwnedTransitionExecution>,
+    registry: Option<Arc<owned_persist::ReconstructedOwned>>,
     pub(super) budget: ProofBudget,
     pub(super) cancelled: Arc<AtomicBool>,
     compatibility: CompatibilityReport,
@@ -467,6 +468,8 @@ impl PartialEq for PreparedOwnedTransitionV2 {
             && self.execution.target == other.execution.target
             && self.execution.metadata == other.execution.metadata
             && self.execution.current() == other.execution.current()
+            && self.registry.as_ref().map(|registry| &registry.snapshot)
+                == other.registry.as_ref().map(|registry| &registry.snapshot)
             && self.execution.initialization == other.execution.initialization
             && self.compatibility == other.compatibility
             && self.budget.units == other.budget.units
@@ -577,6 +580,7 @@ fn finish(
     meter.charge(1)?;
     Ok(PreparedOwnedTransitionV2 {
         execution,
+        registry: None,
         budget,
         cancelled,
         compatibility,
@@ -616,8 +620,9 @@ where
         };
         verify(&mut context)?;
     }
-    drop(registry);
-    finish(execution, budget, cancelled, &mut meter)
+    let mut prepared = finish(execution, budget, cancelled, &mut meter)?;
+    prepared.registry = Some(Arc::new(registry));
+    Ok(prepared)
 }
 pub(crate) fn prepare_owned_withdrawal<F>(
     current: &ProjectSnapshot,
@@ -765,9 +770,12 @@ impl ProductStore {
         let proof = &prepared.execution.continuation;
         // Prepay the retained local owner header and its cleanup.
         meter.charge(2)?;
-        meter.charge(owned_persist::TRANSITION_RECONSTRUCT_PAYMENT)?;
-        let (registry, execution) = owned_persist::reconstruct_and_transition(
+        let current_registry = prepared.registry.as_ref().ok_or_else(|| {
+            refuse("owned transition", "authenticated preparation registry is missing")
+        })?;
+        let execution = owned_persist::transition_from_registry(
             &current,
+            current_registry,
             proof.before(),
             proof.after(),
             &proof.request().inventory.sources,
@@ -776,9 +784,10 @@ impl ProductStore {
             prepared.is_withdrawal(),
             &mut meter,
         )?;
-        let fresh = finish(
+        let mut fresh = finish(
             execution, prepared.budget, prepared.cancelled.clone(), &mut meter,
         )?;
+        fresh.registry = Some(Arc::clone(current_registry));
         if &fresh != prepared {
             return Err(refuse(
                 "owned transition",
@@ -844,16 +853,16 @@ impl ProductStore {
         meter.charge(LOCKED_ARCHIVE_TRANSPORT_PAYMENT)?;
         {
             let (registry, candidate_registry) = if fresh.is_withdrawal() {
-                (Some(registry), None)
+                (Some(current_registry.as_ref()), None)
             } else {
                 let candidate_registry = super::verify_appended_transition_with_archive(
-                    &current, &next, registry, fresh.execution.clone(), &fresh.compatibility, &mut meter,
+                    &current, &next, (**current_registry).clone(), fresh.execution.clone(), &fresh.compatibility, &mut meter,
                 )?;
                 (None, Some(candidate_registry))
             };
             let archive_policy = if fresh.is_withdrawal() {
                 Some(LockedArchivePolicy {
-                    registry: registry.as_ref().expect("withdrawal registry is retained"),
+                    registry: registry.expect("withdrawal registry is retained"),
                     execution: &fresh.execution,
                 })
             } else {
@@ -861,7 +870,7 @@ impl ProductStore {
             };
             let mut check = OwnedPolicyCheck {
                 execution: &fresh.execution,
-                registry: registry.as_ref(),
+                registry,
                 meter: &mut meter,
             };
             verify(
