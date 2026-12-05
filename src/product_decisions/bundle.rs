@@ -374,7 +374,26 @@ fn validate_bundle_with_archive_token(
         }
     ], [Ok(validated_archive.as_ref().map(|archive| archive.retain_snapshot()))])
 }
-fn validate_bundle_locked(
+fn validate_bundle_locked_with_registry(
+    snapshot: &ProjectSnapshot,
+    bundle: &IntentionBundle,
+    capsule: &LockedArchivePolicy<'_>,
+    recorder: &PolicyFrameRecorder<'_>,
+    registry: &crate::product_store::scope::ValidatedOwnedRegistry,
+) -> Result<crate::product_store::scope::ValidatedOwnedSnapshot> {
+    validate_bundle_body!(snapshot, bundle, accepted, accepted_ranges, validated_archive, {
+        Some(crate::product_store::scope::validated_archive(snapshot, registry.clone()))
+    }, [
+        let archive = validated_archive.as_ref().ok_or_else(|| invalid("locked withdrawal archive proof is missing"))?;
+        let capture = RetainedPolicyDecisionCapture { accepted: &accepted, ranges: &accepted_ranges };
+        let dispatch = RetainedPolicyDispatch { capture, run: RetainedPolicyDecisionCapture::run };
+        crate::product_store::scope::check_retained_transition_policies_with_frames_and_archive(
+            snapshot, archive, capsule, recorder, dispatch,
+        )?;
+    ], [Ok::<_, StoreError>(validated_archive.as_ref().map(|archive| archive.retain_snapshot()))])?
+    .ok_or_else(|| invalid("locked withdrawal archive proof was not retained"))
+}
+fn validate_bundle_locked_full(
     snapshot: &ProjectSnapshot, bundle: &IntentionBundle, capsule: &LockedArchivePolicy<'_>,
 ) -> Result<()> {
     validate_bundle_body!(snapshot, bundle, accepted, accepted_ranges, _validated_archive, {
@@ -383,6 +402,14 @@ fn validate_bundle_locked(
     }, [
         retained_bundle_body!(snapshot, crate::product_store::scope::check_retained_transition_policies_locked, [capsule,], accepted, accepted_ranges);
     ], [Ok(())])
+}
+#[cfg(test)]
+fn validate_bundle_locked(
+    snapshot: &ProjectSnapshot,
+    bundle: &IntentionBundle,
+    capsule: &LockedArchivePolicy<'_>,
+) -> Result<()> {
+    validate_bundle_locked_full(snapshot, bundle, capsule)
 }
 
 struct RetainedPolicyDecisionCapture<'call> {
@@ -466,7 +493,7 @@ macro_rules! export_bundle_body {
 }
 impl<'gate, R: RuntimeAdapter> owned_transition::RecordContinuationCapture<'_, 'gate, R> {
     pub(super) fn verify(self, check: &mut crate::product_store::scope::OwnedPolicyCheck<'gate>, recorder: &mut PolicyFrameRecorder<'gate>) -> Result<()> {
-        let Self { engine, store, current, fresh, next, plan, candidate, change, capsule } = self;
+        let Self { engine, store, current, fresh, next, plan, candidate, candidate_registry, validated_candidate, change, capsule } = self;
         owned_transition::locked_verification_body!(engine, store, current, fresh, next, plan, candidate, change, check, ids, [
             let ids = owned_policy::check_withdrawal_recorded(&engine.archive, check, recorder).map_err(owned_transition::into_store_error)?;
         ], [
@@ -479,15 +506,10 @@ impl<'gate, R: RuntimeAdapter> owned_transition::RecordContinuationCapture<'_, '
                     let archive = IntentArchive::new(store.clone());
                     export_bundle_body!(archive, candidate, bundle, [
                         {
-                            let bundle_ref = &bundle;
-                            validate_bundle_body!(candidate, bundle_ref, accepted, accepted_ranges, _validated_archive, {
-                                candidate.validate()?;
-                                None::<crate::product_store::scope::ValidatedOwnedArchive<'_>>
-                            }, [
-                                let capture = RetainedPolicyDecisionCapture { accepted: &accepted, ranges: &accepted_ranges };
-                                let dispatch = RetainedPolicyDispatch { capture, run: RetainedPolicyDecisionCapture::run };
-                                crate::product_store::scope::check_retained_transition_policies_with_frames(candidate, capsule, recorder, dispatch)?;
-                            ], []);
+                            let validated = validate_bundle_locked_with_registry(
+                                candidate, &bundle, capsule, recorder, candidate_registry,
+                            )?;
+                            *validated_candidate = Some(validated);
                         }
                     ], [bundle])
                 };
@@ -525,7 +547,7 @@ impl IntentArchive {
     pub(super) fn export_for_locked_withdrawal(
         &self, snapshot: &ProjectSnapshot, capsule: &LockedArchivePolicy<'_>,
     ) -> Result<IntentionBundle> {
-        export_bundle_body!(self, snapshot, bundle, [validate_bundle_locked(snapshot, &bundle, capsule)?;], [Ok(bundle)])
+        export_bundle_body!(self, snapshot, bundle, [validate_bundle_locked_full(snapshot, &bundle, capsule)?;], [Ok(bundle)])
     }
     pub fn restore_for(&self, snapshot: &ProjectSnapshot, bundle: &IntentionBundle) -> Result<()> {
         self.restore_for_validated(snapshot, bundle, None)

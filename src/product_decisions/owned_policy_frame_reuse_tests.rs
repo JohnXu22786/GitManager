@@ -98,7 +98,7 @@ impl DecisionEngine<LocalRuntime> {
         self.with_owned_transition(context.clone(), || {
         result = Some(store.adopt_owned_transition_verified(change.revision, &prepared,
             &change.prepared, &change.decisions, secondary.clone(),
-            |current, fresh, next, plan, candidate, check, capsule, _candidate_registry, _validated_candidate| {
+            |current, fresh, next, plan, candidate, check, capsule, candidate_registry, validated_candidate| {
                 reached = true;
                 let capsule = capsule.expect("actual locked writer");
                 if *variant == "clipped-profile" {
@@ -120,7 +120,8 @@ impl DecisionEngine<LocalRuntime> {
                     secondary.store(true, std::sync::atomic::Ordering::Release);
                 }
 
-                let capture = RecordContinuationCapture { engine: self, store, current, fresh, next, plan, candidate, change: &change, capsule };
+                let candidate_registry = candidate_registry.expect("verified candidate registry");
+                let capture = RecordContinuationCapture { engine: self, store, current, fresh, next, plan, candidate, candidate_registry, validated_candidate, change: &change, capsule };
                 let run = match *variant {
                     "f0-short" | "f0-exact" => RecordContinuationCapture::assert_f0_exact_for_test,
                     "fp-short" => RecordContinuationCapture::assert_fp_short_for_test,

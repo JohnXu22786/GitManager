@@ -69,6 +69,8 @@ pub(super) struct RecordContinuationCapture<'call, 'gate, R: RuntimeAdapter> {
     pub(super) next: &'call DecisionGraph,
     pub(super) plan: &'call AdoptionPlan,
     pub(super) candidate: &'call ProjectSnapshot,
+    pub(super) candidate_registry: &'call crate::product_store::scope::ValidatedOwnedRegistry,
+    pub(super) validated_candidate: &'call mut Option<crate::product_store::scope::ValidatedOwnedSnapshot>,
     pub(super) change: &'call VerifiedChange,
     pub(super) capsule: &'call crate::product_store::scope::LockedArchivePolicy<'gate>,
 }
@@ -421,8 +423,12 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                     }
                     if let Some(capsule) = archive_policy {
                         check.charge(const { policy_frame_continuation_payment::<R>() })?;
+                        let candidate_registry = candidate_registry.ok_or_else(|| {
+                            StoreError::Invalid("withdrawal candidate lacks its verified registry".into())
+                        })?;
                         let capture = RecordContinuationCapture {
-                            engine: self, store, current, fresh, next, plan, candidate, change, capsule,
+                            engine: self, store, current, fresh, next, plan, candidate,
+                            candidate_registry, validated_candidate, change, capsule,
                         };
                         let dispatch = crate::product_store::scope::RecordContinuationDispatch {
                             capture, run: RecordContinuationCapture::run,

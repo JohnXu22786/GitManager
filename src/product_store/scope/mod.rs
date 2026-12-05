@@ -155,6 +155,28 @@ where
     owned_persist::check_retained_transition_policies_with_registry(&archive.registry.0, check)
 }
 
+pub(crate) fn check_retained_transition_policies_with_frames_and_archive<C>(
+    snapshot: &ProjectSnapshot,
+    archive: &ValidatedOwnedArchive<'_>,
+    capsule: &LockedArchivePolicy<'_>,
+    recorder: &PolicyFrameRecorder<'_>,
+    dispatch: RetainedPolicyDispatch<C>,
+) -> Result<()>
+{
+    if !archive.belongs_to(snapshot) {
+        return Err(StoreError::Invalid(
+            "validated owned archive belongs to another snapshot".into(),
+        ));
+    }
+    owned_transition::check_retained_transition_policies_with_frames_using_registry(
+        snapshot,
+        &archive.registry.0,
+        capsule,
+        recorder,
+        dispatch,
+    )
+}
+
 pub(crate) fn validated_archive<'snapshot>(
     snapshot: &'snapshot ProjectSnapshot,
     registry: ValidatedOwnedRegistry,

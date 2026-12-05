@@ -852,22 +852,23 @@ impl ProductStore {
         // Prepay both Some and None transports, errors and callback cleanup.
         meter.charge(LOCKED_ARCHIVE_TRANSPORT_PAYMENT)?;
         {
-            let (registry, candidate_registry) = if fresh.is_withdrawal() {
-                (Some(current_registry.as_ref()), None)
-            } else {
-                let candidate_registry = super::verify_appended_transition_with_archive(
-                    &current, &next, current_registry.as_ref(), fresh.execution.clone(), &fresh.compatibility, &mut meter,
-                )?;
-                (None, Some(candidate_registry))
-            };
+            let candidate_registry = super::verify_appended_transition_with_archive(
+                &current,
+                &next,
+                current_registry.as_ref(),
+                fresh.execution.clone(),
+                &fresh.compatibility,
+                &mut meter,
+            )?;
             let archive_policy = if fresh.is_withdrawal() {
                 Some(LockedArchivePolicy {
-                    registry: registry.expect("withdrawal registry is retained"),
+                    registry: current_registry.as_ref(),
                     execution: &fresh.execution,
                 })
             } else {
                 None
             };
+            let registry = fresh.is_withdrawal().then_some(current_registry.as_ref());
             let mut check = OwnedPolicyCheck {
                 execution: &fresh.execution,
                 registry,
@@ -881,7 +882,7 @@ impl ProductStore {
                 &next,
                 &mut check,
                 archive_policy.as_ref(),
-                candidate_registry.as_ref(),
+                Some(&candidate_registry),
                 validated_candidate,
             )?;
         }
@@ -1132,6 +1133,61 @@ pub(crate) fn check_retained_transition_policies_with_frames<C>(
         let transport = RetainedFrameReuseCapture { recorder, check: &mut context, dispatch: &dispatch };
         (transport.dispatch.run)(&transport.dispatch.capture, transport.check, transport.recorder)?;
     ])
+}
+
+/// Validate retained withdrawal policies against an already authenticated
+/// one-transition extension of the current registry. This preserves the same
+/// per-withdrawal policy and frame checks while avoiding a second full
+/// reconstruction of the candidate's complete history.
+pub(crate) fn check_retained_transition_policies_with_frames_using_registry<C>(
+    snapshot: &ProjectSnapshot,
+    registry: &owned_persist::ReconstructedOwned,
+    capsule: &LockedArchivePolicy<'_>,
+    recorder: &PolicyFrameRecorder<'_>,
+    dispatch: RetainedPolicyDispatch<C>,
+) -> Result<()> {
+    if !snapshot.owned_scope().is_ok_and(|state| {
+        state.compositions.values().any(|manifest| {
+            manifest.lowering == OWNED_TRANSITION_LOWERING_VERSION
+                && manifest.transition == ScopeTransition::Withdrawal
+        })
+    }) {
+        return Ok(());
+    }
+    registry.check_snapshot(snapshot)?;
+    let mut meter = ProofMeter::new(
+        ProofBudget::default(),
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    for execution in registry.checked_withdrawals() {
+        meter.charge(1)?;
+        meter.charge(6)?;
+        meter.charge(LOCKED_ARCHIVE_SELECTOR_PAYMENT)?;
+        meter.charge(const { policy_frame_retained_payment::<C>() })?;
+        // A prior source can use the current registry only when its frozen
+        // snapshot is exactly the one authenticated by the locked capsule.
+        let selected_registry = if capsule.registry.snapshot == execution.manifest.basis.frozen.snapshot {
+            Some(capsule.registry)
+        } else {
+            None
+        };
+        let mut context = OwnedPolicyCheck {
+            execution,
+            registry: selected_registry,
+            meter: &mut meter,
+        };
+        let transport = RetainedFrameReuseCapture {
+            recorder,
+            check: &mut context,
+            dispatch: &dispatch,
+        };
+        (transport.dispatch.run)(
+            &transport.dispatch.capture,
+            transport.check,
+            transport.recorder,
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
