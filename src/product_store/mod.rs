@@ -851,6 +851,24 @@ impl ProductStore {
     ) -> Result<()> {
         self.save_with_checkpoint_mode(snapshot, true, || Ok(()), true, owned_registry, #[cfg(test)] fault)
     }
+    fn save_after_applied_transition_with_checkpoint(
+        &self,
+        snapshot: &ProjectSnapshot,
+        owned_registry: Option<scope::ValidatedOwnedRegistry>,
+        checkpoint: impl FnOnce() -> Result<()>,
+        #[cfg(test)] fault: Option<FaultPoint>,
+    ) -> Result<()> {
+        let applied_transition_verified = owned_registry.is_some();
+        self.save_with_checkpoint_mode(
+            snapshot,
+            true,
+            checkpoint,
+            applied_transition_verified,
+            owned_registry,
+            #[cfg(test)]
+            fault,
+        )
+    }
     fn save_after_validated_snapshot(
         &self,
         snapshot: &ProjectSnapshot,

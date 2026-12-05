@@ -888,15 +888,15 @@ impl ProductStore {
         }
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::NextValidate);
-        match validated_candidate.take() {
-            Some(validation) if validation.belongs_to(&next) => {}
+        let validated_registry = match validated_candidate.take() {
+            Some(validation) if validation.belongs_to(&next) => Some(validation.into_registry()),
             Some(_) => {
                 return Err(StoreError::Invalid(
                     "owned transition validation token belongs to another candidate".into(),
                 ))
             }
-            None => next.validate()?,
-        }
+            None => None,
+        };
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::Resume);
         LocalRuntime::with_cancellation(
@@ -916,9 +916,9 @@ impl ProductStore {
         meter.charge(0)?;
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::Save);
-        let result = self.save_with_checkpoint(
+        let result = self.save_after_applied_transition_with_checkpoint(
             &next,
-            true,
+            validated_registry,
             || {
                 #[cfg(test)]
                 match fault {

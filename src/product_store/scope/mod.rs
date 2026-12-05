@@ -93,6 +93,9 @@ impl ValidatedOwnedSnapshot {
     pub(crate) fn belongs_to(&self, snapshot: &ProjectSnapshot) -> bool {
         self.snapshot == *snapshot
     }
+    pub(crate) fn into_registry(self) -> ValidatedOwnedRegistry {
+        self.registry
+    }
 }
 
 /// Opaque validation result bound to one immutable owned snapshot.
