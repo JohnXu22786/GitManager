@@ -226,6 +226,18 @@ impl IntentArchive {
         decode(&self.store.read_extension(digest)?, digest)
     }
     pub(super) fn load(&self, digest: &Digest) -> Result<Vec<AcceptedScene>> {
+        let snapshot = self.store.load()?;
+        self.load_for_snapshot(&snapshot, digest)
+    }
+    /// Validate an archived witness against a caller's already authenticated
+    /// immutable snapshot. Locked transition verification has loaded and
+    /// authenticated this exact basis before it enters policy callbacks, so
+    /// reloading CURRENT here would repeat the entire OwnedV2 history proof.
+    pub(super) fn load_for_snapshot(
+        &self,
+        snapshot: &ProjectSnapshot,
+        digest: &Digest,
+    ) -> Result<Vec<AcceptedScene>> {
         let Content::Scenes { scenes } = self.read(digest)? else {
             return Err(invalid("expected accepted scenes, found another object"));
         };
@@ -235,7 +247,7 @@ impl IntentArchive {
         for s in &scenes {
             s.validate()?;
         }
-        validate_rehearsal_scenes(&self.store.load()?, digest, &scenes)?;
+        validate_rehearsal_scenes(snapshot, digest, &scenes)?;
         Ok(scenes)
     }
     pub(super) fn load_mappings(

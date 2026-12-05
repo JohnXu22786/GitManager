@@ -385,7 +385,7 @@ macro_rules! check_withdrawal_body {
             .iter()
             .find(|d| &d.id == id)
             .ok_or_else(|| invalid("owned retirement decision missing"))?;
-        let $scenes = $archive.load(&$decision.witness)?;
+        let $scenes = $archive.load_for_snapshot(current, &$decision.witness)?;
         $($decision_call)*
     }
     Ok(ids)
