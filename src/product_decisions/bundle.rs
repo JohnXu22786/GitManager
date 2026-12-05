@@ -336,8 +336,7 @@ pub(crate) fn validate_bundle_with_archive(
 }
 fn validate_bundle_full_history(snapshot: &ProjectSnapshot, bundle: &IntentionBundle) -> Result<()> {
     validate_bundle_body!(snapshot, bundle, accepted, accepted_ranges, _validated_archive, {
-        snapshot.validate()?;
-        None::<crate::product_store::scope::ValidatedOwnedArchive<'_>>
+        snapshot.validate_with_archive()?
     }, [
         retained_bundle_body!(snapshot,
             crate::product_store::scope::check_retained_transition_policies,
