@@ -112,6 +112,24 @@ macro_rules! retained_bundle_body {
     })?;
     }};
 }
+fn committed_context_for_archive(
+    snapshot: &ProjectSnapshot,
+    archive: Option<&crate::product_store::scope::ValidatedOwnedArchive<'_>>,
+) -> Result<ScopedExecutionContext> {
+    match archive {
+        Some(archive) => {
+            if !archive.belongs_to(snapshot) {
+                return Err(invalid(
+                    "validated owned archive belongs to another snapshot",
+                ));
+            }
+            let validated = archive.retain_snapshot();
+            ScopedExecutionContext::committed_with_validated_registry(&validated)
+                .map_err(DecisionError::from)
+        }
+        None => ScopedExecutionContext::committed(snapshot).map_err(DecisionError::from),
+    }
+}
 macro_rules! validate_bundle_body {
     ($snapshot:ident, $bundle:ident, $accepted:ident, $accepted_ranges:ident, $validated_archive:ident, $validation:block, [$($finish:tt)*], [$($terminal:tt)*]) => {{
     let $validated_archive = $validation;
@@ -157,7 +175,10 @@ macro_rules! validate_bundle_body {
                 for s in &scenes {
                     s.validate()?;
                     if committed_context.is_none() {
-                        committed_context = Some(ScopedExecutionContext::committed($snapshot)?);
+                        committed_context = Some(committed_context_for_archive(
+                            $snapshot,
+                            $validated_archive.as_ref(),
+                        )?);
                     }
                     committed_context.as_ref().unwrap().verify_seed(
                         &s.program,
