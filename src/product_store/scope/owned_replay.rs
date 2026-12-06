@@ -182,6 +182,14 @@ impl<'a> AppliedTransitionEvidence<'a> {
         std::ptr::eq(self.after, snapshot)
     }
 
+    pub(super) fn binds_before(&self, snapshot: &ProjectSnapshot) -> bool {
+        std::ptr::eq(self.before, snapshot)
+    }
+
+    pub(super) fn operation(&self) -> &str {
+        self.operation
+    }
+
     pub(crate) fn matches_sealed_row(
         &self,
         recipe: &OwnedExecutionRecipe,
@@ -795,6 +803,32 @@ pub(super) fn validate_recipe_history_with(
     recipe_history_body!(prepared, seed, seed_day, data, day, meter,
         [visit(seed, meter)?;], [protected_row(prepared, &frame, row, old, event.day, meter)?;],
         [visit(&frame, meter)?;], [visit(data, meter)], frame, row, old, event)
+}
+
+/// Validate only the runtime event appended to a fully validated current
+/// snapshot. The previous events and producer intervals are already covered by
+/// the exact registry bound to `before`; rebuilding those immutable frames on
+/// every ordinary action needlessly spends the same cumulative proof budget.
+pub(super) fn validate_applied_event_append(
+    prepared: &OwnedExecutionRecipe,
+    before: &ProjectSnapshot,
+    after: &ProjectSnapshot,
+    meter: &mut ProofMeter,
+) -> Result<()> {
+    if after.data.events.len() != before.data.events.len().saturating_add(1)
+        || !after.data.events.starts_with(&before.data.events)
+    {
+        return Err(err("applied runtime transition is not one exact event append"));
+    }
+    validate_recipe_history_with(
+        prepared,
+        &before.data,
+        before.clock_day,
+        &after.data,
+        after.clock_day,
+        meter,
+        &mut |_, _| Ok(()),
+    )
 }
 
 #[derive(Clone)]

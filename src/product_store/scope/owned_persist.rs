@@ -2028,6 +2028,90 @@ pub(super) fn validate_with_applied_transition(
     meter.charge(RegistryOnly::FRAME_PAYMENT)?;
     reconstruct_with(snapshot, meter, RegistryOnly, Some(evidence))
 }
+
+pub(super) fn validate_appended_applied_transition(
+    before: &ProjectSnapshot,
+    snapshot: &ProjectSnapshot,
+    evidence: &owned_replay::AppliedTransitionEvidence<'_>,
+    registry: &ReconstructedOwned,
+    meter: &mut ProofMeter,
+) -> Result<ReconstructedOwned> {
+    if !evidence.binds_before(before) || !evidence.binds_after(snapshot) {
+        return Err(err("applied transition evidence belongs to another snapshot"));
+    }
+    registry.check_snapshot(before)?;
+    snapshot.validate_container()?;
+
+    // Reuse is bound to the complete authenticated history. Charge retained
+    // registry inventory and the runtime-owned frame that is being appended.
+    meter.charge(RegistryOnly::FRAME_PAYMENT)?;
+    meter.charge(canonical_bytes(&before.data)?.len() as u64)?;
+    meter.charge(canonical_bytes(before.owned_scope()?)?.len() as u64)?;
+    let retained_bytes = canonical_bytes(&registry.manifests)?.len()
+        .saturating_add(canonical_bytes(&registry.initializations)?.len());
+    meter.charge(retained_bytes as u64)?;
+    let shared_entries = registry.recipes.len()
+        .saturating_add(registry.proofs.len())
+        .saturating_add(registry.epochs.len());
+    meter.charge((shared_entries as u64).saturating_mul(64))?;
+    meter.charge(64)?;
+
+    let operation = evidence.operation();
+    let receipt = snapshot
+        .operations
+        .get(operation)
+        .ok_or_else(|| err("applied operation receipt is missing"))?;
+    let event = snapshot
+        .data
+        .events
+        .last()
+        .ok_or_else(|| err("appended runtime event is missing"))?;
+    let recipe = registry
+        .recipes
+        .get(&before.active_revision)
+        .ok_or_else(|| err("active owned producer is missing from validated registry"))?;
+    let latest_epoch = registry
+        .epochs
+        .iter()
+        .rev()
+        .find(|epoch| epoch.output == before.active_revision)
+        .ok_or_else(|| err("active owned producer epoch is missing"))?;
+    let appended_receipt_count = snapshot.operations.len() == before.operations.len().saturating_add(1)
+        && before.operations.iter().all(|(id, old)| snapshot.operations.get(id) == Some(old));
+    let appended_scope = snapshot.scope == before.scope
+        && snapshot.decisions == before.decisions
+        && snapshot.adoptions == before.adoptions
+        && snapshot.programs == before.programs
+        && snapshot.active_revision == before.active_revision;
+    if snapshot.revision != before.revision.checked_add(1).ok_or_else(|| err("applied revision overflow"))?
+        || snapshot.clock_day != before.clock_day
+        || snapshot.artifacts != before.artifacts
+        || snapshot.data.project_id != before.data.project_id
+        || snapshot.data.version != before.data.version
+        || snapshot.data.schema != before.data.schema
+        || snapshot.data.generation != before.data.generation.checked_add(1).ok_or_else(|| err("applied generation overflow"))?
+        || snapshot.data.events.len() != before.data.events.len().saturating_add(1)
+        || !snapshot.data.events.starts_with(&before.data.events)
+        || !appended_receipt_count
+        || !appended_scope
+        || receipt.operation != operation
+        || receipt.revision != snapshot.revision
+        || receipt.trace_digest.is_some()
+        || event.operation_id != operation
+        || event.program != before.active_revision
+        || event.sequence != snapshot.data.generation
+        || receipt.revision <= latest_epoch.adoption_revision
+        || snapshot.adoptions.iter().any(|adoption| adoption.revision == receipt.revision)
+    {
+        return Err(err("applied runtime transition changed protected metadata or did not append one current-producer event"));
+    }
+
+    owned_replay::validate_applied_event_append(recipe, before, snapshot, meter)?;
+    let mut registry = registry.clone();
+    registry.snapshot = canonical_digest(IdentityDomain::Data, snapshot)?;
+    Ok(registry)
+}
+
 macro_rules! reconstruct_body {
     ($snapshot:ident, $meter:ident, $finish:ident, $F:ident, $origin:ident, $layer:ident, $manifest:ident, $init:ident, $graphs:ident, $result:ident, $historical:ident, $proof:ident, $prepared:ident, $transition:ident, $initial:ident, $tail_index:ident, $tail_epoch:ident, $tail_recipe:ident, $tail_revision:ident, $tail_data:ident, $tail_day:ident, $state:ident, [$($state_serialization:tt)*], [$($completed_scope:tt)*], [$($initial_slot:tt)*], [$($transition_slot:tt)*], [$($prospective_slot:tt)*], [$($prospective_arc:tt)*], [$($completed_finish:tt)*], [$($tail_slot:tt)*], [$($final_tail_slot:tt)*]) => {{
     let mut $origin = None;

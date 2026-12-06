@@ -335,6 +335,19 @@ impl ProductStore {
     fn clear_validation_cache(&self) {
         self.validation_cache_guard().verified = None;
     }
+    fn cached_owned_registry(
+        &self,
+        snapshot: &ProjectSnapshot,
+    ) -> Option<scope::ValidatedOwnedRegistry> {
+        let identity = Self::validation_identity(snapshot);
+        let cache = self.validation_cache_guard();
+        let validated = cache.verified.as_ref()?;
+        (validated.identity == identity
+            && validated.pointer.revision == snapshot.revision
+            && validated.pointer.project_id == snapshot.data.project_id)
+            .then(|| validated.owned_registry.clone())
+            .flatten()
+    }
     fn validation_identity(snapshot: &ProjectSnapshot) -> ValidationIdentity {
         let runtime = LocalRuntime::default();
         ValidationIdentity {
@@ -1044,6 +1057,7 @@ impl ProductStore {
         limits.validate()?;
         let _lock = self.root.lock()?;
         let mut snapshot = self.load()?;
+        let current_owned_registry = self.cached_owned_registry(&snapshot);
         let request = canonical_digest(IdentityDomain::Input, input)?;
         if let Some(receipt) = snapshot.operations.get(operation) {
             return if receipt.request == request {
@@ -1092,7 +1106,12 @@ impl ProductStore {
             .ok_or_else(|| StoreError::Corrupt("applied operation receipt missing".into()))?
             .request;
         let owned_registry = scope::verify_transition_after_apply(
-            &before, &snapshot, operation, &step, stored_request,
+            &before,
+            &snapshot,
+            operation,
+            &step,
+            stored_request,
+            current_owned_registry.as_ref(),
         )?;
         self.save_after_applied_transition(
             &snapshot,

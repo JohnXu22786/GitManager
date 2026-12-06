@@ -1001,6 +1001,7 @@ pub(super) fn verify_transition_after_apply(
     operation: &str,
     step: &TraceStep,
     request: &Digest,
+    current_registry: Option<&ValidatedOwnedRegistry>,
 ) -> Result<Option<ValidatedOwnedRegistry>> {
     if !matches!(&before.scope, ScopeEnvelope::OwnedV2(_)) {
         verify_transition(before, after)?;
@@ -1016,6 +1017,17 @@ pub(super) fn verify_transition_after_apply(
         verify_transition(before, after)?;
         return Ok(None);
     };
+    if let Some(current_registry) = current_registry {
+        let registry = current_registry.registry();
+        let next = owned_persist::validate_appended_applied_transition(
+            before,
+            after,
+            &evidence,
+            &registry,
+            &mut meter,
+        )?;
+        return Ok(Some(ValidatedOwnedRegistry(Arc::new(next))));
+    }
     // `apply_inner` is the sole caller and builds `after` from a clone of
     // `before`, mutating only runtime-owned fields. Full reconstruction below
     // revalidates the resulting scope and policy history.
