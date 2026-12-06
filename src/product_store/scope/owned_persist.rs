@@ -2098,7 +2098,7 @@ pub(super) fn validate_appended_applied_transition(
         || receipt.revision != snapshot.revision
         || receipt.trace_digest.is_some()
         || event.operation_id != operation
-        || event.program != before.active_revision
+        || event.program != recipe.target().artifact.program_digest
         || event.sequence != snapshot.data.generation
         || receipt.revision <= latest_epoch.adoption_revision
         || snapshot.adoptions.iter().any(|adoption| adoption.revision == receipt.revision)
