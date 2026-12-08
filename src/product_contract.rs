@@ -1368,6 +1368,14 @@ pub fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
 pub fn canonical_digest<T: Serialize>(domain: IdentityDomain, value: &T) -> Result<Digest> {
     Ok(bytes_digest(domain, &canonical_bytes(value)?))
 }
+pub(crate) fn canonical_digest_with_len<T: Serialize>(
+    domain: IdentityDomain,
+    value: &T,
+) -> Result<(Digest, usize)> {
+    let bytes = canonical_bytes(value)?;
+    let len = bytes.len();
+    Ok((bytes_digest(domain, &bytes), len))
+}
 /// A fresh canonical encoding, not a semantic proof or admission capability.
 /// No raw-byte constructor, mutable view, extraction, clone or wire format exists.
 pub(crate) struct CanonicalEvidenceBytes(Vec<u8>);

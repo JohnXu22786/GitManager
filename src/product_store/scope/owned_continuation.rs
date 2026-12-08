@@ -1155,7 +1155,8 @@ fn reorder_projections(
 }
 
 /// This result is minted only after comparing the full structured closure.
-struct VerifiedSourceContinuation {
+#[derive(Clone)]
+pub(super) struct VerifiedSourceContinuation {
     identity: Digest,
     protected: Dependencies,
     influenced: Dependencies,
@@ -1207,6 +1208,8 @@ const CONTINUATION_CANONICAL_PAYMENT: u64 = comparison_payment(
         (size_of::<usize>(), 8),
     ],
 );
+// Fixed handoff packet retained by the exact General route boundary.
+const CONTINUATION_CACHE_HANDOFF_PAYMENT: u64 = 704;
 
 fn charged_bytes<T: Serialize + ?Sized>(
     value: &T,
@@ -1356,6 +1359,43 @@ fn continuation(
     controlled: &Dependencies,
     meter: &mut ProofMeter,
 ) -> AdmissionResult<VerifiedSourceContinuation> {
+    let remaining_before = meter.remaining_for_admission();
+    let (memo_key, memo_key_len) = crate::product_contract::canonical_digest_with_len(
+        IdentityDomain::Data,
+        &(
+            "verified-source-continuation/1",
+            revision(old)?,
+            revision(new)?,
+            old_sources,
+            new_sources,
+            side,
+            seed,
+            controlled,
+        ),
+    )?;
+    let memo_key_payment = u64::try_from(memo_key_len)
+        .map_err(|_| refuse("budget", "canonical memo key byte count overflow"))?;
+    meter.charge(memo_key_payment)?;
+    if let Some((proof, replay_cost)) = meter.cached_source_continuation(&memo_key) {
+        // The canonical memo key bytes were charged above. Pay the cached
+        // comparison floor, proof packet, and fixed handoff from the remaining
+        // replay debit, bounded by the original full verification debit.
+        let proof_packet =
+            canonical_bytes(&(&proof.identity, &proof.protected, &proof.influenced))?;
+        let cached_payment = CONTINUATION_CANONICAL_PAYMENT
+            .saturating_add(proof_packet.len() as u64)
+            .saturating_add(CONTINUATION_CACHE_HANDOFF_PAYMENT);
+        if !meter.authenticated_reconstruction_cache() {
+            meter.charge(replay_cost.saturating_sub(memo_key_payment))?;
+        } else {
+            meter.charge(
+                replay_cost
+                    .saturating_sub(memo_key_payment)
+                    .min(cached_payment),
+            )?;
+        }
+        return Ok(proof);
+    }
     same_shell(&old.program, &new.program, side, &old_sources.root_entity)?;
     let old_ids: BTreeSet<_> = old_sources.edits.iter().map(|e| &e.id).collect();
     let new_ids: BTreeSet<_> = new_sources.edits.iter().map(|e| &e.id).collect();
@@ -1501,11 +1541,14 @@ fn continuation(
     meter.charge(0)?;
     let commitment = bytes.into_evidence_digest();
     drop(evidence);
-    Ok(VerifiedSourceContinuation {
+    let verified = VerifiedSourceContinuation {
         identity: commitment,
         protected: closed,
         influenced,
-    })
+    };
+    let replay_cost = remaining_before - meter.remaining_for_admission();
+    meter.remember_source_continuation(memo_key, verified.clone(), replay_cost);
+    Ok(verified)
 }
 
 fn statement_receiver(step: &Statement) -> Option<&Expr> {

@@ -918,6 +918,23 @@ impl LocalRuntime {
         expected: &Type,
         day: i32,
     ) -> Result<DataValue> {
+        self.evaluate_record_projection_and_fuel_with(
+            checks, limits, program, data, row, binding, expression, expected, day,
+        )
+        .map(|(value, _)| value)
+    }
+    pub(crate) fn evaluate_record_projection_and_fuel_with<'a>(
+        &self,
+        checks: &mut ProjectionValidation<'a>,
+        limits: RuntimeLimits,
+        program: &'a CapturedProgram,
+        data: &DataSnapshot,
+        row: &RecordRef,
+        binding: &str,
+        expression: &Expr,
+        expected: &Type,
+        day: i32,
+    ) -> Result<(DataValue, u64)> {
         let (source, facts) = checks.source(program)?;
         data.validate()?;
         self.evaluate_projection_inner(
@@ -1224,6 +1241,7 @@ impl LocalRuntime {
             source,
             facts,
         )
+        .map(|(value, _)| value)
     }
     fn evaluate_projection_inner(
         &self,
@@ -1238,7 +1256,7 @@ impl LocalRuntime {
         checks: &mut ProjectionValidation<'_>,
         source: Option<usize>,
         facts: CaptureFacts,
-    ) -> Result<DataValue> {
+    ) -> Result<(DataValue, u64)> {
         validate_day(day)?;
         limits.validate()?;
         if data.project_id != program.binding.project_id || !valid_id(binding) {
@@ -1287,7 +1305,8 @@ impl LocalRuntime {
                 }
             }
         }
-        Ok(result)
+        let fuel_used = limits.fuel.saturating_sub(meter.fuel);
+        Ok((result, fuel_used))
     }
     pub fn compatibility_at(
         &self,

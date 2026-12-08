@@ -6,6 +6,53 @@ use std::sync::{atomic::AtomicBool, Arc};
 
 pub(crate) use super::owned_epoch::VerifiedOwnedTransitionExecution;
 pub(super) use super::owned_epoch::{OwnedExecutionRecipe, OwnedProducerEpoch};
+
+type ValidatedIntervalKey = (Digest, usize, u64, u64, i32, Digest);
+
+fn validate_interval_once(
+    snapshot: &ProjectSnapshot,
+    producer: &Digest,
+    recipe: &OwnedExecutionRecipe,
+    adoption_revision: u64,
+    end_revision: u64,
+    data: &DataSnapshot,
+    day: i32,
+    validated: &mut BTreeSet<ValidatedIntervalKey>,
+    meter: &mut ProofMeter,
+) -> Result<()> {
+    let endpoint = canonical_digest(IdentityDomain::Data, data)?;
+    let key = (
+        producer.clone(),
+        match recipe {
+            OwnedExecutionRecipe::Initial(prepared) => {
+                std::sync::Arc::as_ptr(&prepared.proof) as usize
+            }
+            OwnedExecutionRecipe::Transition(execution) => {
+                std::sync::Arc::as_ptr(execution) as usize
+            }
+        },
+        adoption_revision,
+        end_revision,
+        day,
+        endpoint,
+    );
+    if validated.contains(&key) {
+        return Ok(());
+    }
+    owned_epoch::validate_interval(
+        snapshot,
+        recipe,
+        adoption_revision,
+        end_revision,
+        data,
+        day,
+        meter,
+    )?;
+    if validated.len() < MAX_ITEMS {
+        validated.insert(key);
+    }
+    Ok(())
+}
 #[derive(Clone)]
 pub(crate) struct ReconstructedOwned {
     pub snapshot: Digest,
@@ -1904,6 +1951,19 @@ pub(super) fn reconstruct(
     reconstruct_with(snapshot, meter, RegistryOnly, None)
 }
 
+pub(super) fn reconstruct_persisted_history(
+    snapshot: &ProjectSnapshot,
+    meter: &mut ProofMeter,
+) -> Result<ReconstructedOwned> {
+    // This path authenticates an already persisted complete history. Reusing
+    // exact successful continuation proofs pays their canonical packet rather
+    // than charging the original source analysis a second time.
+    meter.with_authenticated_reconstruction(|meter| {
+        meter.charge(RegistryOnly::FRAME_PAYMENT)?;
+        reconstruct_with(snapshot, meter, RegistryOnly, None)
+    })
+}
+
 // The locked writer has just authenticated the old complete registry and the
 // exact new transition. Bind that proof to its one controlled snapshot append
 // instead of replaying every old interval again during candidate admission.
@@ -2115,6 +2175,10 @@ pub(super) fn validate_appended_applied_transition(
 macro_rules! reconstruct_body {
     ($snapshot:ident, $meter:ident, $finish:ident, $F:ident, $origin:ident, $layer:ident, $manifest:ident, $init:ident, $graphs:ident, $result:ident, $historical:ident, $proof:ident, $prepared:ident, $transition:ident, $initial:ident, $tail_index:ident, $tail_epoch:ident, $tail_recipe:ident, $tail_revision:ident, $tail_data:ident, $tail_day:ident, $state:ident, [$($state_serialization:tt)*], [$($completed_scope:tt)*], [$($initial_slot:tt)*], [$($transition_slot:tt)*], [$($prospective_slot:tt)*], [$($prospective_arc:tt)*], [$($completed_finish:tt)*], [$($tail_slot:tt)*], [$($final_tail_slot:tt)*]) => {{
     let mut $origin = None;
+    // A cold reconstruction may encounter the same producer interval in
+    // several later transition prefixes. Reuse only successful proofs whose
+    // producer, revision bounds, clock and complete endpoint data all match.
+    let mut validated_intervals = BTreeSet::<ValidatedIntervalKey>::new();
     $($completed_scope)*
     let $state = $snapshot.owned_scope()?;
     if $state.layers.len() > MAX_LAYERS
@@ -2303,8 +2367,9 @@ $($initial_slot)*
                             next_recipe.seed(), next_recipe.basis().clock_day,
                             next_recipe.basis().revision,
                         );
-                        owned_epoch::validate_interval($snapshot, $tail_recipe, $tail_epoch.adoption_revision,
-                            endpoint_revision, endpoint, endpoint_day, $meter)?;
+                        validate_interval_once($snapshot, &$tail_epoch.output, $tail_recipe,
+                            $tail_epoch.adoption_revision, endpoint_revision, endpoint,
+                            endpoint_day, &mut validated_intervals, $meter)?;
                     } else {
                         // Ordinary tails stay native; the selected slot can discharge
                         // only its exact completed first Initial interval.
@@ -2603,9 +2668,9 @@ $($prospective_arc)*
                             next_recipe.seed(), next_recipe.basis().clock_day,
                             next_recipe.basis().revision,
                         );
-                        owned_epoch::validate_interval($snapshot, $tail_recipe,
+                        validate_interval_once($snapshot, &$tail_epoch.output, $tail_recipe,
                             $tail_epoch.adoption_revision, endpoint_revision,
-                            endpoint, endpoint_day, $meter)?;
+                            endpoint, endpoint_day, &mut validated_intervals, $meter)?;
                     }
                 } else {
                     // Ordinary tails stay native; the selected slot can discharge

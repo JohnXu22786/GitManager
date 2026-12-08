@@ -53,6 +53,10 @@ pub(crate) struct ProofMeter {
     millis: u64,
     cancelled: Arc<AtomicBool>,
     additional_cancelled: Option<Arc<AtomicBool>>,
+    source_continuations:
+        BTreeMap<Digest, (super::owned_continuation::VerifiedSourceContinuation, u64)>,
+    authenticated_reconstruction: bool,
+    protected_projections: BTreeMap<(Digest, u64, i32, Digest, Digest, Digest), DataValue>,
     #[cfg(test)]
     adoption_diagnostic: (u64, u8, u32, u8),
 }
@@ -72,6 +76,9 @@ impl ProofMeter {
             millis: budget.elapsed_millis,
             cancelled,
             additional_cancelled: None,
+            source_continuations: BTreeMap::new(),
+            authenticated_reconstruction: false,
+            protected_projections: BTreeMap::new(),
             #[cfg(test)]
             adoption_diagnostic: adoption_diagnostic::meter(std::panic::Location::caller()),
         };
@@ -80,6 +87,57 @@ impl ProofMeter {
     }
     pub(super) fn watch_cancellation(&mut self, token: &Arc<AtomicBool>) {
         self.additional_cancelled = Some(token.clone());
+    }
+    pub(super) fn cached_source_continuation(
+        &self,
+        key: &Digest,
+    ) -> Option<(super::owned_continuation::VerifiedSourceContinuation, u64)> {
+        self.source_continuations
+            .get(key)
+            .map(|(proof, cost)| (proof.clone(), *cost))
+    }
+    pub(super) fn authenticated_reconstruction_cache(&self) -> bool {
+        self.authenticated_reconstruction
+    }
+    pub(super) fn with_authenticated_reconstruction<T>(
+        &mut self,
+        run: impl FnOnce(&mut Self) -> AdmissionResult<T>,
+    ) -> AdmissionResult<T> {
+        let previous = self.authenticated_reconstruction;
+        self.authenticated_reconstruction = true;
+        let result = run(self);
+        self.authenticated_reconstruction = previous;
+        result
+    }
+    pub(super) fn remember_source_continuation(
+        &mut self,
+        key: Digest,
+        proof: super::owned_continuation::VerifiedSourceContinuation,
+        replay_cost: u64,
+    ) {
+        if self.source_continuations.len() < MAX_ITEMS {
+            self.source_continuations
+                .entry(key)
+                .or_insert((proof, replay_cost));
+        }
+    }
+    pub(super) fn cached_protected_projection(
+        &self,
+        key: &(Digest, u64, i32, Digest, Digest, Digest),
+    ) -> Option<DataValue> {
+        self.protected_projections.get(key).cloned()
+    }
+    pub(super) fn remember_protected_projection(
+        &mut self,
+        key: (Digest, u64, i32, Digest, Digest, Digest),
+        value: DataValue,
+    ) {
+        if self.protected_projections.len() < MAX_ITEMS {
+            self.protected_projections.entry(key).or_insert(value);
+        }
+    }
+    pub(super) fn remaining_for_admission(&self) -> u64 {
+        self.left
     }
     #[cfg_attr(test, track_caller)]
     pub(super) fn charge_cause(&mut self, units: u64) -> std::result::Result<(), ProofChargeFailure> {
@@ -127,6 +185,22 @@ impl ProofMeter {
     pub(super) fn runtime(&mut self) -> AdmissionResult<RuntimeLimits> {
         let mut limits = RuntimeLimits::default();
         self.charge(limits.fuel)?;
+        let remaining = self
+            .millis
+            .saturating_sub(self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+        if remaining == 0 {
+            return Err(refuse("budget", "cumulative elapsed budget exhausted"));
+        }
+        limits.elapsed_millis = limits.elapsed_millis.min(remaining);
+        Ok(limits)
+    }
+    /// Bound a pure historical projection by both the unchanged per-run cap
+    /// and the remaining cumulative host fuel. The caller charges measured
+    /// interpreter fuel after the read-only evaluation completes.
+    pub(super) fn projection_runtime(&mut self) -> AdmissionResult<RuntimeLimits> {
+        self.charge(0)?;
+        let mut limits = RuntimeLimits::default();
+        limits.fuel = limits.fuel.min(self.left);
         let remaining = self
             .millis
             .saturating_sub(self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
@@ -782,6 +856,19 @@ mod budget_tests {
         )
         .unwrap();
         assert!(meter.runtime().unwrap().elapsed_millis <= 100);
+    }
+    #[test]
+    fn projection_run_keeps_default_cap_and_clips_to_cumulative_remainder() {
+        let mut meter =
+            ProofMeter::new(ProofBudget::default(), Arc::new(AtomicBool::new(false))).unwrap();
+        let full = meter.projection_runtime().unwrap();
+        assert_eq!(full.fuel, RuntimeLimits::default().fuel);
+        meter.charge(9_950_000).unwrap();
+        let remaining = meter.remaining_for_admission();
+        let clipped = meter.projection_runtime().unwrap();
+        assert_eq!(clipped.fuel, remaining);
+        assert!(clipped.fuel < RuntimeLimits::default().fuel);
+        assert_eq!(meter.remaining_for_admission(), remaining);
     }
 }
 

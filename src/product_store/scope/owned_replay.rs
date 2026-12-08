@@ -324,33 +324,7 @@ impl<'a> AppliedTransitionEvidence<'a> {
 macro_rules! protected_row_body {
     ($prepared:ident, $data:expr, $row:ident, $prior:ident, $day:expr, $meter:ident, $evidence:expr, $event:expr, [$($early_success:tt)*], [$($finish:tt)*]) => {
         crate::product_store::scope::owned_replay::protected_row_body!($prepared, $data, $row, $prior, $day, $meter, $evidence, $event,
-            [$($early_success)*], [$($finish)*], metadata, [
-        let runtime = LocalRuntime::with_cancellation($meter.cancelled());
-        let mut checks = crate::product_runtime::ProjectionValidation::default();
-        let mut captured = BTreeSet::new();
-        for (i, projection) in $prepared.projections().iter().enumerate() {
-            if !captured.insert(&metadata.saved[i]) {
-                continue;
-            }
-            let limits = $meter.runtime()?;
-            let value = runtime.evaluate_record_projection_with(
-                &mut checks,
-                limits,
-                $prepared.target(),
-                $data,
-                &history::row_ref($row),
-                &projection.binding,
-                &$prepared.capture_expression(projection)?,
-                &projection.host_value_type,
-                $day,
-            )?;
-            if $row.values.get(&metadata.saved[i]) != Some(&value) {
-                return Err(crate::product_store::scope::owned_replay::err(
-                    "saved completion value does not regenerate from its historical frame",
-                ));
-            }
-        }
-            ])
+            [$($early_success)*], [$($finish)*], metadata, [])
     };
     ($prepared:ident, $data:expr, $row:ident, $prior:ident, $day:expr, $meter:ident, $evidence:expr, $event:expr, [$($early_success:tt)*], [$($finish:tt)*], $metadata:ident, [$($projection:tt)*]) => {{
     let proof = &$prepared.initial().proof;
@@ -412,7 +386,111 @@ macro_rules! protected_row_body {
             },
             None => false,
         };
-        if !reused_projection { $($projection)* }
+        if !reused_projection {
+            let runtime = LocalRuntime::with_cancellation($meter.cancelled());
+            let mut checks = crate::product_runtime::ProjectionValidation::default();
+            let mut captured = BTreeSet::new();
+            for (i, projection) in $prepared.projections().iter().enumerate() {
+                if !captured.insert(&$metadata.saved[i]) {
+                    continue;
+                }
+                let projection_identity = canonical_digest(
+                    IdentityDomain::Data,
+                    &(projection, $prepared.active()),
+                )?;
+                let row_local = crate::product_store::scope::owned_replay::row_local_projection(
+                    &projection.candidate, &projection.binding,
+                )
+                    && projection.baseline.as_ref().is_none_or(|baseline|
+                        crate::product_store::scope::owned_replay::row_local_projection(
+                            baseline, &projection.binding,
+                        ));
+                let query_scope = if row_local { None } else {
+                    crate::product_store::scope::owned_replay::correlated_query_scope(
+                        projection, $prepared.active(),
+                    )
+                };
+                let row_identity = if row_local || query_scope.is_some() {
+                    crate::product_store::scope::owned_replay::row_local_projection_identity(
+                        projection, $row,
+                    )?
+                } else {
+                    canonical_digest(IdentityDomain::Data, $row)?
+                };
+                let data_identity = if row_local {
+                    $meter.charge(canonical_bytes(&($data.project_id.clone(), &$data.schema))?.len() as u64)?;
+                    canonical_digest(
+                        IdentityDomain::Data,
+                        &("row-local-projection", &$data.project_id, &$data.schema),
+                    )?
+                } else if let Some(query_scope) = &query_scope {
+                    let row_reference = DataValue::Reference {
+                        entity: $row.entity.clone(),
+                        record: $row.id.clone(),
+                    };
+                    let related_records: Vec<_> = $data.records.iter().filter(|record| {
+                        query_scope.get(&record.entity).is_some_and(|fields| fields.iter().any(|field|
+                            record.values.get(field) == Some(&row_reference)
+                        ))
+                    }).collect();
+                    let scoped = (&$data.project_id, &$data.schema, &$row.entity, &$row.id, &related_records);
+                    $meter.charge(canonical_bytes(&scoped)?.len() as u64)?;
+                    canonical_digest(IdentityDomain::Data, &scoped)?
+                } else {
+                    $meter.charge(canonical_bytes(&(&$data.project_id, &$data.schema, &$data.records))?.len() as u64)?;
+                    canonical_digest(
+                        IdentityDomain::Data,
+                        &(&$data.project_id, &$data.schema, &$data.records),
+                    )?
+                };
+                let projection_key = (
+                    $prepared.target().artifact.program_digest.clone(),
+                    0,
+                    $day,
+                    data_identity,
+                    projection_identity,
+                    row_identity.clone(),
+                );
+                let value = if let Some(value) = $meter.cached_protected_projection(&projection_key) {
+                    $meter.charge(canonical_bytes(&value)?.len() as u64)?;
+                    $meter.charge(0)?;
+                    value
+                } else {
+                    let available = $meter.remaining_for_admission();
+                    let limits = $meter.projection_runtime()?;
+                    let (value, fuel_used) = runtime.evaluate_record_projection_and_fuel_with(
+                        &mut checks,
+                        limits,
+                        $prepared.target(),
+                        $data,
+                        &history::row_ref($row),
+                        &projection.binding,
+                        &$prepared.capture_expression(projection)?,
+                        &projection.host_value_type,
+                        $day,
+                    ).map_err(|error| {
+                        if available < RuntimeLimits::default().fuel
+                            && matches!(&error, crate::product_contract::AdapterError::BudgetExhausted(message)
+                                if message == "evaluation fuel exhausted")
+                        {
+                            crate::product_store::scope::common_fact_admission::refuse(
+                                "budget", "cumulative proof/initialization budget exhausted",
+                            )
+                        } else {
+                            crate::product_store::StoreError::Runtime(error)
+                        }
+                    })?;
+                    $meter.charge(fuel_used)?;
+                    $meter.remember_protected_projection(projection_key, value.clone());
+                    value
+                };
+                if $row.values.get(&$metadata.saved[i]) != Some(&value) {
+                    return Err(crate::product_store::scope::owned_replay::err(
+                        "saved completion value does not regenerate from its historical frame",
+                    ));
+                }
+            }
+        }
     } else {
         if $prepared.completed($row)?
             || $metadata
@@ -425,6 +503,529 @@ macro_rules! protected_row_body {
     }
     $($finish)*
     }};
+}
+
+pub(super) fn row_local_projection(expression: &Expr, binding: &str) -> bool {
+    match expression {
+        Expr::Literal { .. } | Expr::State { .. } | Expr::Today => true,
+        Expr::Variable { name } => name == binding,
+        Expr::Field { record, .. }
+        | Expr::Lower { value: record }
+        | Expr::Not { value: record } => row_local_projection(record, binding),
+        Expr::Equal { left, right }
+        | Expr::Less { left, right }
+        | Expr::Add { left, right }
+        | Expr::Subtract { left, right }
+        | Expr::Concat { left, right }
+        | Expr::TextContains {
+            text: left,
+            search: right,
+        }
+        | Expr::Coalesce {
+            value: left,
+            fallback: right,
+        }
+        | Expr::DateAdd {
+            date: left,
+            days: right,
+        }
+        | Expr::DateDifference {
+            later: left,
+            earlier: right,
+        } => row_local_projection(left, binding) && row_local_projection(right, binding),
+        Expr::If {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            row_local_projection(condition, binding)
+                && row_local_projection(then_value, binding)
+                && row_local_projection(else_value, binding)
+        }
+        Expr::And { values } | Expr::Or { values } => values
+            .iter()
+            .all(|value| row_local_projection(value, binding)),
+        Expr::Query { .. }
+        | Expr::Filter { .. }
+        | Expr::Map { .. }
+        | Expr::Count { .. }
+        | Expr::Any { .. }
+        | Expr::All { .. }
+        | Expr::Sum { .. }
+        | Expr::Contains { .. } => false,
+    }
+}
+
+fn bound_record_path(expression: &Expr, binding: &str) -> Option<Vec<String>> {
+    match expression {
+        Expr::Variable { name } if name == binding => Some(Vec::new()),
+        Expr::Field { record, field } => {
+            let mut path = bound_record_path(record, binding)?;
+            path.push(field.clone());
+            Some(path)
+        }
+        _ => None,
+    }
+}
+
+fn collect_bound_record_fields(expression: &Expr, binding: &str, fields: &mut BTreeSet<String>) {
+    match expression {
+        Expr::Field { record, field } => {
+            if let Some(path) = bound_record_path(record, binding) {
+                fields.insert(path.first().cloned().unwrap_or_else(|| field.clone()));
+            }
+            collect_bound_record_fields(record, binding, fields);
+        }
+        Expr::Lower { value } | Expr::Not { value } => {
+            collect_bound_record_fields(value, binding, fields);
+        }
+        Expr::Equal { left, right }
+        | Expr::Less { left, right }
+        | Expr::Add { left, right }
+        | Expr::Subtract { left, right }
+        | Expr::Concat { left, right }
+        | Expr::TextContains {
+            text: left,
+            search: right,
+        }
+        | Expr::Coalesce {
+            value: left,
+            fallback: right,
+        }
+        | Expr::DateAdd {
+            date: left,
+            days: right,
+        }
+        | Expr::DateDifference {
+            later: left,
+            earlier: right,
+        } => {
+            collect_bound_record_fields(left, binding, fields);
+            collect_bound_record_fields(right, binding, fields);
+        }
+        Expr::If {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            collect_bound_record_fields(condition, binding, fields);
+            collect_bound_record_fields(then_value, binding, fields);
+            collect_bound_record_fields(else_value, binding, fields);
+        }
+        Expr::And { values } | Expr::Or { values } => {
+            for value in values {
+                collect_bound_record_fields(value, binding, fields);
+            }
+        }
+        Expr::Query {
+            predicate, sort, ..
+        } => {
+            collect_bound_record_fields(predicate, binding, fields);
+            for key in sort {
+                collect_bound_record_fields(&key.value, binding, fields);
+            }
+        }
+        Expr::Literal { .. }
+        | Expr::Variable { .. }
+        | Expr::State { .. }
+        | Expr::Today
+        | Expr::Filter { .. }
+        | Expr::Map { .. }
+        | Expr::Count { .. }
+        | Expr::Any { .. }
+        | Expr::All { .. }
+        | Expr::Sum { .. }
+        | Expr::Contains { .. } => {}
+    }
+}
+
+pub(super) fn row_local_projection_identity(
+    projection: &OwnedProjectionRecipe,
+    row: &Record,
+) -> Result<Digest> {
+    let mut fields = BTreeSet::new();
+    collect_bound_record_fields(&projection.candidate, &projection.binding, &mut fields);
+    if let Some(baseline) = &projection.baseline {
+        collect_bound_record_fields(baseline, &projection.binding, &mut fields);
+    }
+    Ok(canonical_digest(
+        IdentityDomain::Data,
+        &(
+            &row.entity,
+            &row.id,
+            fields
+                .into_iter()
+                .map(|field| {
+                    let value = row.values.get(&field);
+                    (field, value)
+                })
+                .collect::<Vec<_>>(),
+        ),
+    )?)
+}
+
+fn direct_query_row_field<'a>(expression: &'a Expr, query_binding: &str) -> Option<&'a str> {
+    match expression {
+        Expr::Field { record, field } if matches!(&**record, Expr::Variable { name } if name == query_binding) => {
+            Some(field)
+        }
+        _ => None,
+    }
+}
+
+fn correlated_query_field(
+    expression: &Expr,
+    query_binding: &str,
+    row_binding: &str,
+) -> Option<String> {
+    match expression {
+        Expr::Equal { left, right } => {
+            if direct_query_row_field(left, query_binding).is_some()
+                && matches!(&**right, Expr::Variable { name } if name == row_binding)
+            {
+                direct_query_row_field(left, query_binding).map(str::to_owned)
+            } else if direct_query_row_field(right, query_binding).is_some()
+                && matches!(&**left, Expr::Variable { name } if name == row_binding)
+            {
+                direct_query_row_field(right, query_binding).map(str::to_owned)
+            } else {
+                None
+            }
+        }
+        Expr::And { values } => values
+            .iter()
+            .find_map(|value| correlated_query_field(value, query_binding, row_binding)),
+        _ => None,
+    }
+}
+
+fn contains_query(expression: &Expr) -> bool {
+    match expression {
+        Expr::Query { .. } => true,
+        Expr::Field { record, .. }
+        | Expr::Lower { value: record }
+        | Expr::Not { value: record } => contains_query(record),
+        Expr::Equal { left, right }
+        | Expr::Less { left, right }
+        | Expr::Add { left, right }
+        | Expr::Subtract { left, right }
+        | Expr::Concat { left, right }
+        | Expr::TextContains {
+            text: left,
+            search: right,
+        }
+        | Expr::Coalesce {
+            value: left,
+            fallback: right,
+        }
+        | Expr::DateAdd {
+            date: left,
+            days: right,
+        }
+        | Expr::DateDifference {
+            later: left,
+            earlier: right,
+        } => contains_query(left) || contains_query(right),
+        Expr::If {
+            condition,
+            then_value,
+            else_value,
+        } => contains_query(condition) || contains_query(then_value) || contains_query(else_value),
+        Expr::And { values } | Expr::Or { values } => values.iter().any(contains_query),
+        Expr::Count { items }
+        | Expr::Any { items, .. }
+        | Expr::All { items, .. }
+        | Expr::Sum { items, .. }
+        | Expr::Filter { items, .. }
+        | Expr::Map { items, .. } => contains_query(items),
+        Expr::Contains { items, value } => contains_query(items) || contains_query(value),
+        Expr::Literal { .. } | Expr::Variable { .. } | Expr::State { .. } | Expr::Today => false,
+    }
+}
+
+fn collect_correlated_queries(
+    expression: &Expr,
+    row_binding: &str,
+    scopes: &mut BTreeMap<String, BTreeSet<String>>,
+) -> bool {
+    match expression {
+        Expr::Query {
+            entity,
+            binding,
+            predicate,
+            sort,
+            ..
+        } => {
+            if binding == row_binding
+                || contains_query(predicate)
+                || sort.iter().any(|key| contains_query(&key.value))
+            {
+                return false;
+            }
+            let Some(field) = correlated_query_field(predicate, binding, row_binding) else {
+                return false;
+            };
+            scopes.entry(entity.clone()).or_default().insert(field);
+            true
+        }
+        Expr::Count { items }
+        | Expr::Any { items, .. }
+        | Expr::All { items, .. }
+        | Expr::Sum { items, .. } => collect_correlated_queries(items, row_binding, scopes),
+        Expr::Equal { left, right }
+        | Expr::Less { left, right }
+        | Expr::Add { left, right }
+        | Expr::Subtract { left, right }
+        | Expr::Concat { left, right }
+        | Expr::TextContains {
+            text: left,
+            search: right,
+        }
+        | Expr::Coalesce {
+            value: left,
+            fallback: right,
+        }
+        | Expr::DateAdd {
+            date: left,
+            days: right,
+        }
+        | Expr::DateDifference {
+            later: left,
+            earlier: right,
+        } => {
+            collect_correlated_queries(left, row_binding, scopes)
+                && collect_correlated_queries(right, row_binding, scopes)
+        }
+        Expr::If {
+            condition,
+            then_value,
+            else_value,
+        } => {
+            collect_correlated_queries(condition, row_binding, scopes)
+                && collect_correlated_queries(then_value, row_binding, scopes)
+                && collect_correlated_queries(else_value, row_binding, scopes)
+        }
+        Expr::And { values } | Expr::Or { values } => values
+            .iter()
+            .all(|value| collect_correlated_queries(value, row_binding, scopes)),
+        Expr::Field { record, .. }
+        | Expr::Lower { value: record }
+        | Expr::Not { value: record } => collect_correlated_queries(record, row_binding, scopes),
+        Expr::Filter { .. } | Expr::Map { .. } | Expr::Contains { .. } => false,
+        Expr::Literal { .. } | Expr::Variable { .. } | Expr::State { .. } | Expr::Today => true,
+    }
+}
+
+pub(super) fn correlated_query_scope(
+    projection: &OwnedProjectionRecipe,
+    active: bool,
+) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let expression = if active {
+        &projection.candidate
+    } else {
+        projection.baseline.as_ref()?
+    };
+    let mut scopes = BTreeMap::new();
+    if collect_correlated_queries(expression, &projection.binding, &mut scopes)
+        && !scopes.is_empty()
+    {
+        Some(scopes)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod projection_memo_tests {
+    use super::*;
+
+    #[test]
+    fn row_local_projection_memo_requires_exact_binding_and_rejects_data_queries() {
+        let local = Expr::Equal {
+            left: Box::new(Expr::Field {
+                record: Box::new(Expr::Variable {
+                    name: "record".into(),
+                }),
+                field: "status".into(),
+            }),
+            right: Box::new(Expr::Literal {
+                value_type: Type::Text,
+                value: DataValue::Text {
+                    value: "done".into(),
+                },
+            }),
+        };
+        assert!(row_local_projection(&local, "record"));
+        assert!(!row_local_projection(&local, "other"));
+
+        let query = Expr::Query {
+            entity: "job".into(),
+            binding: "candidate".into(),
+            predicate: Box::new(local.clone()),
+            sort: Vec::new(),
+            limit: MAX_COLLECTION,
+            include_archived: false,
+        };
+        assert!(!row_local_projection(&query, "record"));
+    }
+
+    #[test]
+    fn row_local_projection_identity_ignores_unread_fields_but_binds_read_values() {
+        let projection = OwnedProjectionRecipe {
+            location: "completion.status".into(),
+            destination: OwnedProjectionDestination::RootCount {
+                observable: "completed".into(),
+                include_archived: false,
+            },
+            binding: "record".into(),
+            value_type: Type::Text,
+            host_value_type: Type::Text,
+            absent_value: None,
+            baseline: None,
+            candidate: Expr::Field {
+                record: Box::new(Expr::Variable {
+                    name: "record".into(),
+                }),
+                field: "status".into(),
+            },
+            capture_required: true,
+        };
+        let program = canonical_digest(IdentityDomain::Data, &"program").unwrap();
+        let row = |revision, status: &str, audit: &str| Record {
+            entity: "job".into(),
+            id: "one".into(),
+            revision,
+            created_program: program.clone(),
+            archived: false,
+            values: [
+                (
+                    "status".into(),
+                    DataValue::Text {
+                        value: status.into(),
+                    },
+                ),
+                (
+                    "audit".into(),
+                    DataValue::Text {
+                        value: audit.into(),
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        assert_eq!(
+            row_local_projection_identity(&projection, &row(1, "done", "first")).unwrap(),
+            row_local_projection_identity(&projection, &row(8, "done", "later")).unwrap(),
+        );
+        assert_ne!(
+            row_local_projection_identity(&projection, &row(8, "done", "later")).unwrap(),
+            row_local_projection_identity(&projection, &row(9, "open", "later")).unwrap(),
+        );
+
+        let query_projection = OwnedProjectionRecipe {
+            candidate: Expr::Query {
+                entity: "job".into(),
+                binding: "candidate".into(),
+                predicate: Box::new(Expr::And {
+                    values: vec![
+                        Expr::Equal {
+                            left: Box::new(Expr::Field {
+                                record: Box::new(Expr::Variable {
+                                    name: "candidate".into(),
+                                }),
+                                field: "owner".into(),
+                            }),
+                            right: Box::new(Expr::Variable {
+                                name: "record".into(),
+                            }),
+                        },
+                        Expr::Equal {
+                            left: Box::new(Expr::Field {
+                                record: Box::new(Expr::Variable {
+                                    name: "candidate".into(),
+                                }),
+                                field: "status".into(),
+                            }),
+                            right: Box::new(Expr::Field {
+                                record: Box::new(Expr::Variable {
+                                    name: "record".into(),
+                                }),
+                                field: "status".into(),
+                            }),
+                        },
+                    ],
+                }),
+                sort: Vec::new(),
+                limit: MAX_COLLECTION,
+                include_archived: false,
+            },
+            ..projection
+        };
+        assert_ne!(
+            row_local_projection_identity(&query_projection, &row(8, "done", "later")).unwrap(),
+            row_local_projection_identity(&query_projection, &row(9, "open", "later")).unwrap(),
+            "correlated-query row reads must be bound into the projection memo key",
+        );
+    }
+
+    #[test]
+    fn query_cache_scope_requires_a_positive_row_reference_equality() {
+        let query = |predicate| Expr::Count {
+            items: Box::new(Expr::Query {
+                entity: "pause".into(),
+                binding: "pause_row".into(),
+                predicate: Box::new(predicate),
+                sort: Vec::new(),
+                limit: MAX_COLLECTION,
+                include_archived: false,
+            }),
+        };
+        let recipe = |candidate| OwnedProjectionRecipe {
+            location: "pause-count".into(),
+            destination: OwnedProjectionDestination::RootCount {
+                observable: "pause-count".into(),
+                include_archived: false,
+            },
+            binding: "record".into(),
+            value_type: Type::Integer,
+            host_value_type: Type::Integer,
+            absent_value: None,
+            baseline: None,
+            candidate,
+            capture_required: true,
+        };
+        let relation = Expr::Equal {
+            left: Box::new(Expr::Field {
+                record: Box::new(Expr::Variable {
+                    name: "pause_row".into(),
+                }),
+                field: "job".into(),
+            }),
+            right: Box::new(Expr::Variable {
+                name: "record".into(),
+            }),
+        };
+        assert_eq!(
+            correlated_query_scope(&recipe(query(relation)), true).unwrap(),
+            [("pause".into(), ["job".into()].into_iter().collect())]
+                .into_iter()
+                .collect(),
+        );
+        let uncorrelated = Expr::Equal {
+            left: Box::new(Expr::Field {
+                record: Box::new(Expr::Variable {
+                    name: "pause_row".into(),
+                }),
+                field: "pending".into(),
+            }),
+            right: Box::new(Expr::Literal {
+                value_type: Type::Boolean,
+                value: DataValue::Boolean { value: true },
+            }),
+        };
+        assert!(correlated_query_scope(&recipe(query(uncorrelated)), true).is_none());
+    }
 }
 
 macro_rules! native_completed_projection {

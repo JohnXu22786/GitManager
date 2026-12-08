@@ -120,7 +120,9 @@ pub(crate) fn verify_snapshot_with_archive(
                 ProofBudget::default(),
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             )?;
-            let registry = ValidatedOwnedRegistry(Arc::new(owned_persist::reconstruct(snapshot, &mut meter)?));
+            let registry = ValidatedOwnedRegistry(Arc::new(
+                owned_persist::reconstruct_persisted_history(snapshot, &mut meter)?,
+            ));
             Ok(Some(ValidatedOwnedArchive { snapshot, registry }))
         }
     }
