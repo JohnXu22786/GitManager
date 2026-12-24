@@ -1283,6 +1283,26 @@ fn retained_rows<T: Clone>(
     }
     Ok(result)
 }
+#[cfg(test)]
+thread_local! {
+    // Only track the first actual growth within the named call site while
+    // armed. Ordinals are those of the caller's live allocation context.
+    static HISTORICAL_RECEIPT_GROWTH: std::cell::Cell<Option<usize>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn observe_historical_receipt_growth_for_test<T>(
+    load: impl FnOnce() -> T,
+) -> (T, Option<usize>) {
+    HISTORICAL_RECEIPT_GROWTH.with(|first| {
+        assert_eq!(first.replace(Some(0)), None, "nested receipt growth probe");
+        let result = load();
+        (result, first.replace(None).filter(|ordinal| *ordinal != 0))
+    })
+}
+
 fn retained_state(state: &OwnedScopeStateV2, revision: u64,
     meter: &mut ProofMeter) -> Result<OwnedScopeStateV2> {
     let adoptions = retained_rows(&state.adoptions, meter, |a| a.revision <= revision)?;
@@ -1410,12 +1430,20 @@ fn historical_basis(
         session: frozen.session.clone(),
         clock_day: frozen.day,
         decisions: basis.graph.clone(),
-        adoptions: snapshot
-            .adoptions
-            .iter()
-            .filter(|a| a.revision <= frozen.revision)
-            .cloned()
-            .collect(),
+        adoptions: {
+            #[cfg(test)]
+            let prior_growths = meter.history_allocations.growth_requests();
+            let rows = retained_rows(&snapshot.adoptions, meter, |a| a.revision <= frozen.revision);
+            #[cfg(test)]
+            if meter.history_allocations.growth_requests() > prior_growths {
+                HISTORICAL_RECEIPT_GROWTH.with(|first| {
+                    if first.get() == Some(0) {
+                        first.set(Some(prior_growths + 1));
+                    }
+                });
+            }
+            rows?
+        },
         operations: snapshot
             .operations
             .iter()

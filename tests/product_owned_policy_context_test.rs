@@ -773,3 +773,87 @@ fn retained_target_proof_preserves_real_history_errors_and_remaining_steps() {
     assert_eq!(std::fs::read(current_path).unwrap(), pointer);
     assert_eq!(store.load().unwrap(), snapshot);
 }
+
+#[test]
+fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
+    use product_store::StoreError;
+    use std::{cell::RefCell, rc::Rc};
+    let (dir, store, a, b) = archive_policy_small_basis();
+    let path = dir.path().join("store");
+    let pointer = path.join("CURRENT");
+    let previous = std::fs::read(&pointer).unwrap();
+    let previous_snapshot = ProductStore::open(&path).unwrap().load().unwrap();
+    let current = archive_policy_adopt_small(&store, &a, &b, false);
+    let committed = std::fs::read(&pointer).unwrap();
+    assert_ne!(previous, committed);
+    assert!(previous_snapshot.revision < current.revision);
+    let decision = current.decisions.decisions.iter()
+        .find(|d| d.status == DecisionStatus::Active).unwrap();
+    let witness = path.join(format!("extension-{}.json", decision.witness.as_str()));
+    let accepted = std::fs::read(&witness).unwrap();
+    let runner = engine(&store);
+    let baseline = runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap();
+    assert_eq!(baseline.state, EvidenceState::Observed);
+    assert_eq!(baseline.origin, ExecutionOrigin::ProductionRuntime);
+    assert!(!baseline.trace.is_empty() && !baseline.observations.is_empty());
+    assert!(baseline.errors.is_empty() && baseline.uncovered.is_empty());
+    let unchanged = || {
+        assert_eq!(std::fs::read(&pointer).unwrap(), committed);
+        assert_eq!(std::fs::read(&witness).unwrap(), accepted);
+        assert_eq!(ProductStore::open(&path).unwrap().load().unwrap(), current);
+    };
+    for boundary in [
+        LockedRetainedBoundaryForTest::WitnessRead,
+        LockedRetainedBoundaryForTest::BeforeCurrent,
+        LockedRetainedBoundaryForTest::AfterCurrent,
+    ] {
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let hit = observed.clone();
+        let actual_file = if boundary == LockedRetainedBoundaryForTest::WitnessRead {
+            witness.clone()
+        } else { pointer.clone() };
+        let altered = if boundary == LockedRetainedBoundaryForTest::WitnessRead {
+            b"{}".to_vec()
+        } else { previous.clone() };
+        let original = if boundary == LockedRetainedBoundaryForTest::WitnessRead {
+            &accepted
+        } else { &committed };
+        let restore = actual_file.clone();
+        let error = with_locked_retained_boundary_hook_for_test(
+            move |point| {
+                let mut phases = hit.borrow_mut();
+                assert!(!phases.contains(&point), "one authentic replay reaches each phase at most once");
+                phases.push(point);
+                if point == boundary {
+                    std::fs::write(&actual_file, &altered).unwrap();
+                }
+            },
+            || runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap_err(),
+        );
+        use LockedRetainedBoundaryForTest::*;
+        let wanted: &[LockedRetainedBoundaryForTest] = match boundary {
+            WitnessRead => &[WitnessRead],
+            BeforeCurrent => &[WitnessRead, BeforeCurrent],
+            AfterCurrent => &[WitnessRead, BeforeCurrent, ObservedReplay, AfterCurrent],
+            ObservedReplay => unreachable!("not an injected comparison boundary"),
+        };
+        assert_eq!(observed.borrow().as_slice(), wanted);
+        assert_eq!(std::fs::read(&pointer).unwrap().as_slice(),
+            (if boundary == LockedRetainedBoundaryForTest::WitnessRead { &committed } else { &previous }).as_slice(),
+            "real path must not publish over the injected fixture state");
+        std::fs::write(&restore, original).unwrap();
+        match boundary {
+            LockedRetainedBoundaryForTest::WitnessRead => assert!(matches!(error,
+                DecisionError::Store(StoreError::Corrupt(ref reason)) if reason == "intention object checksum mismatch"), "{error:?}"),
+            LockedRetainedBoundaryForTest::BeforeCurrent => assert!(matches!(error,
+                DecisionError::Invalid(ref reason) if reason == "retained scene snapshot changed"), "{error:?}"),
+            LockedRetainedBoundaryForTest::AfterCurrent => assert!(matches!(error,
+                DecisionError::Invalid(ref reason) if reason == "saved work changed during retained scene replay"), "{error:?}"),
+            LockedRetainedBoundaryForTest::ObservedReplay => unreachable!(),
+        }
+        unchanged();
+        let retry = runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap();
+        assert_eq!(retry, baseline, "restoring the real archive/pointer exactly reproduces observed replay evidence");
+        unchanged();
+    }
+}

@@ -305,7 +305,38 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     // A new handle cannot use the verified registry from open_verified.
     let cold = || ProductStore::open(recovery.path().join("recovered")).unwrap();
     let mut cold_context = product_alloc::AllocationContext::new();
-    assert_eq!(cold().load_with_allocation_context(&mut cold_context).unwrap(), committed);
+    let (cold_loaded, receipt_growth) = observe_historical_receipt_growth_for_test(|| {
+        cold().load_with_allocation_context(&mut cold_context)
+    });
+    assert_eq!(cold_loaded.unwrap(), committed);
+    let receipt_growth = receipt_growth.expect("cold reconstruction grows historical project receipts");
+    let pointer_json: serde_json::Value = serde_json::from_slice(&current_before).unwrap();
+    let object_path = current_path.with_file_name(format!(
+        "object-{}.json", pointer_json["object"].as_str().unwrap(),
+    ));
+    let object_before = std::fs::read(&object_path).unwrap();
+    let visit = cold();
+    let mut refusal = product_alloc::AllocationContext::fail_nth_growth(
+        std::num::NonZeroUsize::new(receipt_growth).unwrap(), false,
+    );
+    let (result, observed) = observe_historical_receipt_growth_for_test(|| {
+        visit.load_with_allocation_context(&mut refusal)
+    });
+    assert_eq!(observed, Some(receipt_growth), "refusal must reach the actual historical receipt Vec");
+    assert_eq!(refusal.growth_requests(), receipt_growth);
+    assert!(matches!(
+        result,
+        Err(product_store::StoreError::PointerCodec(
+            product_store::PointerCodecFailure::Allocation(failure)
+        )) if failure.kind == product_alloc::AllocationFailureKind::Injected
+            && failure.site == product_alloc::AllocationSite::Vector
+    ));
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    assert_eq!(visit.load_with_allocation_context(&mut refusal).unwrap(), committed);
+    assert_eq!(cold().load().unwrap(), committed);
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
     let cold_growths = cold_context.growth_requests();
     assert!(cold_growths > growths, "cold reconstruction must reserve producer epochs");
     for nth in growths + 1..=cold_growths {
@@ -323,6 +354,58 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
         assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
         assert_eq!(handle.load().unwrap(), committed);
     }
+    // Make each malformed relationship on a detached copy of the genuinely
+    // persisted two-layer store, never by writing a forged object or pointer.
+    let authentic = cold().load().unwrap();
+    assert_eq!(authentic, committed);
+    let receipts = &authentic.owned_scope().unwrap().adoptions;
+    let [first, later] = receipts.as_slice() else { panic!("two real owned receipts") };
+    assert!(first.initialization.is_some() && later.initialization.is_some());
+    assert_ne!(first.initialization, later.initialization);
+    assert_ne!(first.composition, later.composition);
+    assert_ne!(first.plan, later.plan);
+    assert!(first.revision < later.revision);
+    for receipt in [first, later] {
+        let manifest = &authentic.owned_scope().unwrap().compositions[&receipt.composition];
+        let ordinary = authentic.adoptions.iter().find(|r| r.revision == receipt.revision).unwrap();
+        assert_eq!(ordinary.plan.id, manifest.operation);
+        assert_eq!(ordinary.plan.identity().unwrap(), receipt.plan);
+        assert_eq!(ordinary.active, manifest.output);
+    }
+    let first_manifest = &authentic.owned_scope().unwrap().compositions[&first.composition];
+    assert!(first_manifest.basis.frozen.revision < first.revision,
+        "the cloned duplicate cannot enter the first receipt's frozen history prefix");
+
+    let pointer_json: serde_json::Value = serde_json::from_slice(&current_before).unwrap();
+    let current_object = current_path.with_file_name(format!(
+        "object-{}.json", pointer_json["object"].as_str().unwrap(),
+    ));
+    let current_object_before = std::fs::read(&current_object).unwrap();
+    for (name, expected) in [
+        ("swap-both-valid-receipts", "owned initialization credentials are not in adoption order"),
+        ("duplicate-real-revision", "unknown, reordered or duplicate owned adoption receipt"),
+        ("other-valid-plan", "owned plan identity differs"),
+    ] {
+        let mut changed = authentic.clone();
+        let ScopeEnvelope::OwnedV2(state) = &mut changed.scope else { unreachable!() };
+        match name {
+            "swap-both-valid-receipts" => state.adoptions.swap(0, 1),
+            "duplicate-real-revision" => state.adoptions[1].revision = first.revision,
+            "other-valid-plan" => state.adoptions[1].plan = first.plan.clone(),
+            _ => unreachable!(),
+        }
+        // A real swapped credential is rejected at initialization order first.
+        // The duplicate-revision control separately reaches the order check.
+        let message = format!("Common factual admission: owned persisted proof: {expected}");
+        let refusal = changed.validate().expect_err("altered history unexpectedly validated");
+        assert!(matches!(&refusal,
+            product_store::StoreError::Invalid(actual) if *actual == message),
+            "wrong first refusal for {name}: {refusal:?}");
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+        assert_eq!(std::fs::read(&current_object).unwrap(), current_object_before);
+    }
+    assert_eq!(cold().load().unwrap(), authentic);
+
     let original_member_key = owned_recovery_fixture::member_key(&committed);
     owned_recovery_fixture::add(&recovered, "post-recovery-add", "cold-reopen-job");
     let applied = recovered.load().unwrap();
@@ -406,6 +489,66 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     assert_eq!(second.adoptions, first.adoptions);
     owned_recovery_fixture::assert_member(&second, "unprimed-next-job", &original_member_key, true);
     assert_eq!(ProductStore::open(&cold_path).unwrap().load().unwrap(), second);
+
+    // Lose the caller's acknowledgement only after publishing the actual
+    // third write. The writer and both retry handles start unprimed.
+    const LOST: &str = "unprimed-ack-lost";
+    const TITLE: &str = "unprimed-ack-lost-job";
+    let lost_input = input(TITLE);
+    let second_pointer = std::fs::read(&pointer).unwrap();
+    let interrupted = ProductStore::open(&cold_path).unwrap().apply_with_fault(
+        second.revision, LOST, &lost_input, RuntimeLimits::default(),
+        product_store::FaultPoint::AfterPointer,
+    );
+    assert!(matches!(interrupted,
+        Err(product_store::StoreError::Interrupted(product_store::FaultPoint::AfterPointer))),
+        "the original write must reach its post-publication fault point");
+
+    let published = ProductStore::open(&cold_path).unwrap().load().unwrap();
+    let published_pointer = std::fs::read(&pointer).unwrap();
+    assert_ne!(published_pointer, second_pointer);
+    let pointer_json: serde_json::Value = serde_json::from_slice(&published_pointer).unwrap();
+    let object = cold_path.join(format!("object-{}.json", pointer_json["object"].as_str().unwrap()));
+    let published_object = std::fs::read(&object).unwrap();
+    assert_eq!(published.revision, second.revision + 1);
+    assert_eq!(published.scope, second.scope);
+    assert_eq!(published.adoptions, second.adoptions);
+    assert_eq!(published.artifacts, second.artifacts);
+    assert_eq!(published.active_revision, second.active_revision);
+    assert_eq!(published.data.events.len(), second.data.events.len() + 1);
+    assert!(published.data.events.starts_with(&second.data.events));
+    let event = published.data.events.last().unwrap();
+    assert_eq!(event.operation_id, LOST);
+    assert_eq!(event.program, second.program().unwrap().artifact.program_digest);
+    assert_eq!(published.operations.len(), second.operations.len() + 1);
+    assert!(second.operations.iter().all(|(id, receipt)|
+        published.operations.get(id) == Some(receipt)));
+    let receipt = &published.operations[LOST];
+    assert_eq!(receipt.operation, LOST);
+    assert_eq!(receipt.revision, published.revision);
+    assert_eq!(receipt.request, canonical_digest(IdentityDomain::Input, &lost_input).unwrap());
+    assert_eq!(published.data.records.len(), second.data.records.len() + 1);
+    let title = owned_recovery_fixture::value(TITLE);
+    assert_eq!(published.data.records.iter().filter(|record|
+        record.entity == "job" && record.values.get("title") == Some(&title)).count(), 1);
+    owned_recovery_fixture::assert_member(&published, TITLE, &original_member_key, true);
+
+    // Retry with the original, now stale revision. It must find the matching
+    // durable receipt before considering staleness, without another write.
+    let retried = ProductStore::open(&cold_path).unwrap().apply(
+        second.revision, LOST, &lost_input, RuntimeLimits::default(),
+    ).unwrap();
+    assert_eq!(retried, published);
+    assert_eq!(std::fs::read(&pointer).unwrap(), published_pointer);
+    assert_eq!(std::fs::read(&object).unwrap(), published_object);
+    let conflicts = ProductStore::open(&cold_path).unwrap().apply(
+        second.revision, LOST, &input("different-retry-input"), RuntimeLimits::default(),
+    );
+    assert!(matches!(conflicts, Err(product_store::StoreError::Conflict(reason))
+        if reason == "operation ID was used for a different input"));
+    assert_eq!(std::fs::read(&pointer).unwrap(), published_pointer);
+    assert_eq!(std::fs::read(&object).unwrap(), published_object);
+    assert_eq!(ProductStore::open(&cold_path).unwrap().load().unwrap(), published);
     assert_eq!(store.load().unwrap(), committed);
 }
 

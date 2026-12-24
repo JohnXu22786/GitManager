@@ -257,6 +257,8 @@ impl ValidatedOwnedArchive<'_> {
     }
 }
 mod owned_persist;
+#[cfg(test)]
+pub(crate) use owned_persist::observe_historical_receipt_growth_for_test;
 pub use owned_choice::PreparedOwnedScopedChangeV2;
 pub(crate) use owned_choice::{prepare_owned, OwnedChoiceMode};
 mod owned_coverage;

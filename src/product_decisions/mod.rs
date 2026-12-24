@@ -27,6 +27,37 @@ use crate::product_store::{PreparedAdoption, ProductStore, ProjectSnapshot, Stor
 pub use archive::IntentArchive;
 
 #[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LockedRetainedBoundaryForTest {
+    WitnessRead, BeforeCurrent, ObservedReplay, AfterCurrent,
+}
+#[cfg(test)]
+thread_local! {
+    static LOCKED_RETAINED_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(LockedRetainedBoundaryForTest)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn with_locked_retained_boundary_hook_for_test<T>(
+    hook: impl FnMut(LockedRetainedBoundaryForTest) + 'static, run: impl FnOnce() -> T,
+) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) { LOCKED_RETAINED_HOOK.with(|slot| { slot.borrow_mut().take(); }); }
+    }
+    LOCKED_RETAINED_HOOK.with(|slot| {
+        assert!(slot.borrow().is_none());
+        slot.replace(Some(Box::new(hook)));
+    });
+    let _clear = Clear;
+    run()
+}
+#[cfg(test)]
+fn locked_retained_boundary_for_test(point: LockedRetainedBoundaryForTest) {
+    LOCKED_RETAINED_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() { hook(point); }
+    });
+}
+#[cfg(test)]
 thread_local! {
     static LOCKED_RETAINED_MATCHES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -481,6 +512,8 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             self.archive.retained_scene(&current, decision, scene)?
         };
         #[cfg(test)]
+        if locked.is_some() { locked_retained_boundary_for_test(LockedRetainedBoundaryForTest::BeforeCurrent); }
+        #[cfg(test)]
         let exact_matches = ProductStore::locked_current_matches_for_test();
         if !self.archive.matches_current(&current, locked)? {
             return Err(invalid("retained scene snapshot changed"));
@@ -507,6 +540,13 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             Some(admission.as_ref()),
         )?;
         #[cfg(test)]
+        if locked.is_some() {
+            if run.state == EvidenceState::Observed && !run.trace.is_empty() && !run.observations.is_empty() {
+                locked_retained_boundary_for_test(LockedRetainedBoundaryForTest::ObservedReplay);
+            }
+            locked_retained_boundary_for_test(LockedRetainedBoundaryForTest::AfterCurrent);
+        }
+        #[cfg(test)]
         let exact_matches = ProductStore::locked_current_matches_for_test();
         if !self.archive.matches_current(&current, locked)? {
             return Err(invalid("saved work changed during retained scene replay"));
@@ -519,6 +559,20 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             });
         }
         Ok((run, contexts, actual))
+    }
+    #[cfg(test)]
+    pub(crate) fn run_one_locked_retained_scene_for_test(
+        &self, store: &ProductStore, expected: &ProjectSnapshot, decision: &ScopedDecision,
+    ) -> Result<RunEvidence> {
+        let scenes = self.archive.accepted_scenes(decision)?;
+        let mut context = ScopedExecutionContext::committed(expected)?;
+        store.with_locked_current_for_test(|locked, current| {
+            assert_eq!(current, expected);
+            self.execute_retained_owned_scene(
+                decision, &scenes[0], current.program()?, &current.decisions, "retained-boundary-test",
+                &mut context, 0, &scenes, &mut None, Some(locked),
+            ).map(|(run, _, _)| run)
+        })
     }
     fn capture_mapped_scene(
         &self,

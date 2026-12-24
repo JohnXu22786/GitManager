@@ -89,6 +89,8 @@ impl IntentArchive {
         {
             return Err(invalid("retained scene differs from its exact witness/source/frame"));
         }
+        #[cfg(test)]
+        super::locked_retained_boundary_for_test(super::LockedRetainedBoundaryForTest::WitnessRead);
         if self.store.read_extension(&archive.witness)? != archive.bytes {
             return Err(invalid("retained scene witness changed"));
         }
