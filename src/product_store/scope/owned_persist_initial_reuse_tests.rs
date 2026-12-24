@@ -1337,13 +1337,17 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
     // not a synthetic allocation at an unrelated replay callback. This
     // includes the genuine producer epoch allocation.
     let mut history = AllocationContext::new();
-    assert!(super::super::verify_snapshot_with_allocations(&snapshot, &mut history)
+    let mut owner = AllocationContext::new();
+    assert!(super::super::verify_snapshot_with_owner_allocations(&snapshot, &mut history, &mut owner)
         .unwrap().is_some());
     let growths = history.growth_requests();
+    let owner_growths = owner.growth_requests();
     assert!(growths > 0);
+    assert!(owner_growths > 0);
 
     let mut proof_meter = meter();
     std::mem::swap(&mut proof_meter.history_allocations, &mut history);
+    std::mem::swap(&mut proof_meter.owner_allocations, &mut owner);
     let mut wrong_graph = snapshot.decisions.clone();
     wrong_graph.version = 0;
     proof_meter.with_authenticated_reconstruction(|live| {
@@ -1356,6 +1360,7 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
         assert_eq!(live.remaining_units_for_test(), before - 1);
         assert_eq!(live.replay_window_for_test(), window);
         assert_eq!(live.history_allocations.growth_requests(), growths);
+        assert_eq!(live.owner_allocations.growth_requests(), owner_growths);
 
         // The actual retained candidate/request from the fixture is historical
         // at this point. Deliberately use a wrong graph: the first append-only
@@ -1369,6 +1374,7 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
         assert_eq!(live.remaining_units_for_test(), before - 1);
         assert_eq!(live.replay_window_for_test(), window);
         assert_eq!(live.history_allocations.growth_requests(), growths);
+        assert_eq!(live.owner_allocations.growth_requests(), owner_growths);
         Ok(())
     }).unwrap();
     assert!(!proof_meter.authenticated_reconstruction_cache());
@@ -1386,6 +1392,7 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
             let primary;
             let remaining;
             let admitted_growths;
+            let admitted_owner_growths;
             {
                 let mut live = admission.meter.lock().unwrap();
                 primary = live.cancelled();
@@ -1400,6 +1407,7 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
                 }
                 remaining = live.remaining_units_for_test();
                 admitted_growths = live.history_allocations.growth_requests();
+                admitted_owner_growths = live.owner_allocations.growth_requests();
             }
             let runtime = LocalRuntime::with_cancellation(primary.clone());
             let error = super::super::owned_lifecycle::replay_with_lifecycle_admission(
@@ -1414,6 +1422,7 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
             assert_eq!(live_meter.remaining_units_for_test(), remaining);
             assert_eq!(live_meter.replay_window_for_test(), window);
             assert_eq!(live_meter.history_allocations.growth_requests(), admitted_growths);
+            assert_eq!(live_meter.owner_allocations.growth_requests(), admitted_owner_growths);
             assert!(Arc::ptr_eq(&live_meter.cancelled(), &primary));
             if mode != 0 {
                 assert!(matches!(live_meter.charge(0), Err(StoreError::Invalid(message)) if message == expected));
@@ -1428,6 +1437,7 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
         // Keep the cursor for each independent case, not its spent budget.
         let mut next_meter = meter();
         std::mem::swap(&mut next_meter.history_allocations, &mut proof_meter.history_allocations);
+        std::mem::swap(&mut next_meter.owner_allocations, &mut proof_meter.owner_allocations);
         proof_meter = next_meter;
     }
 }

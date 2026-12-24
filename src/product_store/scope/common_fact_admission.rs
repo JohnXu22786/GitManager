@@ -62,6 +62,9 @@ pub(crate) struct ProofMeter {
     // reconstruction carries the cursor with the meter and restores it even
     // on failure before the caller can retry.
     pub(super) history_allocations: crate::product_alloc::AllocationContext,
+    // Fixed digest key ownership during registry rebuild; independent of the
+    // historical row cursor and of the cumulative proof-work budget.
+    pub(super) owner_allocations: crate::product_alloc::AllocationContext,
     protected_projections: BTreeMap<(Digest, u64, i32, Digest, Digest, Digest), DataValue>,
     #[cfg(test)]
     adoption_diagnostic: (u64, u8, u32, u8),
@@ -86,6 +89,7 @@ impl ProofMeter {
             authenticated_reconstruction: false,
             epoch_buffer: Vec::new(),
             history_allocations: crate::product_alloc::AllocationContext::new(),
+            owner_allocations: crate::product_alloc::AllocationContext::new(),
             predecessor: None,
             protected_projections: BTreeMap::new(),
             #[cfg(test)]
@@ -118,6 +122,7 @@ impl ProofMeter {
             source_continuations: BTreeMap::new(), authenticated_reconstruction: false,
             epoch_buffer: Vec::new(),
             history_allocations: crate::product_alloc::AllocationContext::new(),
+            owner_allocations: crate::product_alloc::AllocationContext::new(),
             predecessor: None, protected_projections: BTreeMap::new(),
             #[cfg(test)]
             adoption_diagnostic: self.adoption_diagnostic,

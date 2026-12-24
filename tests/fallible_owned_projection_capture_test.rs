@@ -354,6 +354,49 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
         assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
         assert_eq!(handle.load().unwrap(), committed);
     }
+    // Independent fixed digest key owner cursor: do not perturb the legacy
+    // Vector or nested JSON growth streams. Each fresh handle really rebuilds
+    // this recovered two-layer registry.
+    let mut owner_context = product_alloc::AllocationContext::new();
+    let mut owner_baseline_history = product_alloc::AllocationContext::new();
+    assert_eq!(cold().load_with_owner_allocation_contexts(
+        &mut owner_baseline_history, &mut product_alloc::AllocationContext::new(),
+        &mut owner_context,
+    ).unwrap(), committed);
+    assert_eq!(owner_baseline_history.growth_requests(), cold_growths);
+    let owner_growths = owner_context.growth_requests();
+    assert!(owner_growths > 0, "cold rebuild must copy registry digest keys");
+    for nth in 1..=owner_growths {
+        let mut owner = product_alloc::AllocationContext::fail_nth_growth(
+            std::num::NonZeroUsize::new(nth).unwrap(), false,
+        );
+        let handle = cold();
+        let failure = match handle.load_with_owner_allocation_contexts(
+            &mut product_alloc::AllocationContext::new(),
+            &mut product_alloc::AllocationContext::new(), &mut owner,
+        ) {
+            Err(product_store::StoreError::PointerCodec(
+                product_store::PointerCodecFailure::Allocation(failure)
+            )) => failure,
+            other => panic!("owner growth {nth}/{owner_growths} did not refuse: {other:?}"),
+        };
+        assert_eq!(failure.kind, product_alloc::AllocationFailureKind::Injected);
+        assert_eq!(failure.site, product_alloc::AllocationSite::String);
+        assert_eq!(failure.requested_bytes, Some(64));
+        assert_eq!(owner.growth_requests(), nth);
+        assert_eq!(owner.first_failure(), Some(failure));
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+        assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+        assert_eq!(handle.load_with_owner_allocation_contexts(
+            &mut product_alloc::AllocationContext::new(),
+            &mut product_alloc::AllocationContext::new(), &mut owner,
+        ).unwrap(), committed);
+        assert_eq!(owner.growth_requests(), nth + owner_growths);
+        assert_eq!(owner.first_failure(), Some(failure));
+        assert_eq!(cold().load().unwrap(), committed);
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+        assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    }
     // Make each malformed relationship on a detached copy of the genuinely
     // persisted two-layer store, never by writing a forged object or pointer.
     let authentic = cold().load().unwrap();

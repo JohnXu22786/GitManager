@@ -2388,7 +2388,7 @@ macro_rules! reconstruct_body {
 $($initial_slot)*
             $result
                 .proofs
-                .insert($manifest.output.clone(), $initial.clone());
+                .insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $initial.clone());
             OwnedExecutionRecipe::Initial($initial)
         } else {
             if receipt.initialization.is_some()
@@ -2504,17 +2504,17 @@ $($transition_slot)*
         }
         if $result
             .recipes
-            .insert($manifest.output.clone(), recipe)
+            .insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, recipe)
             .is_some()
         {
             return Err(err("ambiguous owned executable"));
         }
         $result
             .manifests
-            .insert($manifest.output.clone(), $manifest.clone());
+            .insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $manifest.clone());
         $result
             .initializations
-            .insert($manifest.output.clone(), $init.clone());
+            .insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $init.clone());
         $result.epochs.push(OwnedProducerEpoch {
             output: $manifest.output.clone(),
             adoption_revision: receipt.revision,
@@ -2629,7 +2629,7 @@ $($prospective_arc)*
         if $result
             .recipes
             .insert(
-                $proof.$manifest.output.clone(),
+                $proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?,
                 OwnedExecutionRecipe::Initial($prepared.clone()),
             )
             .is_some()
@@ -2638,17 +2638,17 @@ $($prospective_arc)*
         }
         if $result
             .proofs
-            .insert($proof.$manifest.output.clone(), $prepared)
+            .insert($proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $prepared)
             .is_some()
         {
             return Err(err("prospective recipe aliases another executable"));
         }
         $result
             .manifests
-            .insert($proof.$manifest.output.clone(), $proof.$manifest.clone());
+            .insert($proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $proof.$manifest.clone());
         $result
             .initializations
-            .insert($proof.$manifest.output.clone(), $init.clone());
+            .insert($proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $init.clone());
     }
     for receipt in $state.correspondences.values() {
         let $prepared = $result

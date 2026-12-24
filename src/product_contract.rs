@@ -1308,6 +1308,13 @@ impl Digest {
         &self.0
     }
 
+    /// Copy the already validated digest with an explicit allocation refusal.
+    pub(crate) fn try_copy_with(&self, cx: &mut crate::product_alloc::AllocationContext)
+        -> std::result::Result<Self, crate::product_alloc::AllocationFailure> {
+        crate::product_alloc::try_copy_str(self.as_str(), cx, crate::product_alloc::AllocationSite::String)
+            .map(Self)
+    }
+
     /// Validate and consume the original String without allocating an error.
     pub(crate) fn from_owned_lower_hex(value: String) -> Option<Self> {
         if value.len() == 64

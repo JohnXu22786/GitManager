@@ -158,6 +158,14 @@ pub(super) fn verify_snapshot_with_allocations<'a>(
     snapshot: &'a ProjectSnapshot,
     allocations: &mut crate::product_alloc::AllocationContext,
 ) -> Result<Option<ValidatedOwnedArchive<'a>>> {
+    verify_snapshot_with_owner_allocations(snapshot, allocations, &mut crate::product_alloc::AllocationContext::new())
+}
+
+pub(super) fn verify_snapshot_with_owner_allocations<'a>(
+    snapshot: &'a ProjectSnapshot,
+    allocations: &mut crate::product_alloc::AllocationContext,
+    owner_allocations: &mut crate::product_alloc::AllocationContext,
+) -> Result<Option<ValidatedOwnedArchive<'a>>> {
     match snapshot.current_scope()? {
         family::CurrentScope::ScalarV1(_) => {
             verify::validate(snapshot)?;
@@ -173,7 +181,9 @@ pub(super) fn verify_snapshot_with_allocations<'a>(
                 allocations, crate::product_alloc::AllocationSite::Vector,
             )?;
             std::mem::swap(&mut meter.history_allocations, allocations);
+            std::mem::swap(&mut meter.owner_allocations, owner_allocations);
             let reconstructed = owned_persist::reconstruct_persisted_history(snapshot, &mut meter);
+            std::mem::swap(&mut meter.owner_allocations, owner_allocations);
             std::mem::swap(&mut meter.history_allocations, allocations);
             let registry = ValidatedOwnedRegistry(Arc::new(reconstructed?));
             Ok(Some(ValidatedOwnedArchive { snapshot, registry }))

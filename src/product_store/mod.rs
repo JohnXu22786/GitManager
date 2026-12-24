@@ -357,7 +357,7 @@ impl LockedCurrent<'_> {
                 return Ok(self.snapshot == expected);
             }
             store.finish_current_input(
-                pointer, bytes, false, &mut allocations, &mut AllocationContext::new(), None,
+                pointer, bytes, false, &mut allocations, &mut AllocationContext::new(), &mut AllocationContext::new(), None,
                 |snapshot, _| {
                     store.require_upgrade_complete(snapshot)?;
                     Ok(snapshot == expected)
@@ -433,7 +433,7 @@ impl ProductStore {
             let (pointer, bytes) = self.read_current_input(&mut allocations)?;
             let mut proof = None;
             let snapshot = self.finish_current_input(
-                pointer, bytes, false, &mut allocations, &mut AllocationContext::new(),
+                pointer, bytes, false, &mut allocations, &mut AllocationContext::new(), &mut AllocationContext::new(),
                 Some(&mut proof), |snapshot, _| Ok::<_, StoreError>(snapshot.clone()),
             )?;
             self.require_upgrade_complete(&snapshot)?;
@@ -800,8 +800,14 @@ impl ProductStore {
     #[cfg(test)]
     pub(crate) fn load_with_decode_contexts(&self, allocations: &mut AllocationContext,
         json_allocations: &mut AllocationContext) -> Result<ProjectSnapshot> {
+        self.load_with_owner_allocation_contexts(allocations, json_allocations, &mut AllocationContext::new())
+    }
+    #[cfg(test)]
+    pub(crate) fn load_with_owner_allocation_contexts(&self,
+        allocations: &mut AllocationContext, json_allocations: &mut AllocationContext,
+        owner_allocations: &mut AllocationContext) -> Result<ProjectSnapshot> {
         let result = self
-            .load_current_with_archive_allocations(false, allocations, json_allocations, |snapshot, _| {
+            .load_current_with_archive_allocations(false, allocations, json_allocations, owner_allocations, |snapshot, _| {
                 Ok(snapshot.clone())
             })
             .and_then(|snapshot| {
@@ -847,13 +853,14 @@ impl ProductStore {
         E: From<StoreError>,
     {
         let mut allocations = AllocationContext::new();
-        self.load_current_with_archive_allocations(include_archive, &mut allocations, &mut AllocationContext::new(), consume)
+        self.load_current_with_archive_allocations(include_archive, &mut allocations, &mut AllocationContext::new(), &mut AllocationContext::new(), consume)
     }
     fn load_current_with_archive_allocations<T, E>(
         &self,
         include_archive: bool,
         allocations: &mut AllocationContext,
         json_allocations: &mut AllocationContext,
+        owner_allocations: &mut AllocationContext,
         consume: impl FnOnce(
             &ProjectSnapshot,
             Option<&scope::ValidatedOwnedArchive<'_>>,
@@ -863,7 +870,7 @@ impl ProductStore {
         E: From<StoreError>,
     {
         let (pointer, bytes) = self.read_current_input(allocations)?;
-        self.finish_current_input(pointer, bytes, include_archive, allocations, json_allocations, None, consume)
+        self.finish_current_input(pointer, bytes, include_archive, allocations, json_allocations, owner_allocations, None, consume)
     }
 
     fn read_current_input(&self, allocations: &mut AllocationContext) -> Result<(Pointer, Vec<u8>)> {
@@ -899,6 +906,7 @@ impl ProductStore {
     fn finish_current_input<T, E>(
         &self, pointer: Pointer, bytes: Vec<u8>, include_archive: bool,
         allocations: &mut AllocationContext, json_allocations: &mut AllocationContext,
+        owner_allocations: &mut AllocationContext,
         mut locked_proof: Option<&mut Option<(Pointer, u64)>>,
         consume: impl FnOnce(
             &ProjectSnapshot, Option<&scope::ValidatedOwnedArchive<'_>>,
@@ -952,7 +960,7 @@ impl ProductStore {
             // pointer, bytes and verifier identity below. Referenced intention
             // objects are still independently read by archive admission.
             snapshot.validate_container()?;
-            let archive = scope::verify_snapshot_with_allocations(&snapshot, allocations)?;
+            let archive = scope::verify_snapshot_with_owner_allocations(&snapshot, allocations, owner_allocations)?;
             let owned_registry = archive.as_ref().map(|archive| archive.registry());
             runtime.start(
                 snapshot.program()?,
