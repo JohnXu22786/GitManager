@@ -359,22 +359,40 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     // this recovered two-layer registry.
     let mut owner_context = product_alloc::AllocationContext::new();
     let mut owner_baseline_history = product_alloc::AllocationContext::new();
-    assert_eq!(cold().load_with_owner_allocation_contexts(
-        &mut owner_baseline_history, &mut product_alloc::AllocationContext::new(),
-        &mut owner_context,
-    ).unwrap(), committed);
+    let (baseline_owned, [composition_ordinal, layer_ordinal]) = observe_retained_key_growths_for_test(|| {
+        cold().load_with_owner_allocation_contexts(
+            &mut owner_baseline_history, &mut product_alloc::AllocationContext::new(),
+            &mut owner_context,
+        )
+    });
+    assert_eq!(baseline_owned.unwrap(), committed);
+    let composition_ordinal = composition_ordinal.expect("real historical composition key growth");
+    let layer_ordinal = layer_ordinal.expect("real historical layer key growth");
+    assert!(composition_ordinal < layer_ordinal);
     assert_eq!(owner_baseline_history.growth_requests(), cold_growths);
     let owner_growths = owner_context.growth_requests();
     assert!(owner_growths > 0, "cold rebuild must copy registry digest keys");
+    assert!(layer_ordinal <= owner_growths);
     for nth in 1..=owner_growths {
         let mut owner = product_alloc::AllocationContext::fail_nth_growth(
             std::num::NonZeroUsize::new(nth).unwrap(), false,
         );
         let handle = cold();
-        let failure = match handle.load_with_owner_allocation_contexts(
-            &mut product_alloc::AllocationContext::new(),
-            &mut product_alloc::AllocationContext::new(), &mut owner,
-        ) {
+        let (load_result, observed) = observe_retained_key_growths_for_test(|| {
+            handle.load_with_owner_allocation_contexts(
+                &mut product_alloc::AllocationContext::new(),
+                &mut product_alloc::AllocationContext::new(), &mut owner,
+            )
+        });
+        if nth == composition_ordinal {
+            assert_eq!(observed, [Some(composition_ordinal), None],
+                "must refuse at actual first historical composition key");
+        }
+        if nth == layer_ordinal {
+            assert_eq!(observed, [Some(composition_ordinal), Some(layer_ordinal)],
+                "must refuse at actual first historical layer key");
+        }
+        let failure = match load_result {
             Err(product_store::StoreError::PointerCodec(
                 product_store::PointerCodecFailure::Allocation(failure)
             )) => failure,

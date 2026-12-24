@@ -1303,6 +1303,39 @@ pub(crate) fn observe_historical_receipt_growth_for_test<T>(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    // First actual digest-key growths in the historical composition and layer
+    // maps, respectively. Unarmed calls do not retain observations.
+    static RETAINED_KEY_GROWTHS: std::cell::Cell<Option<[Option<usize>; 2]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn observe_retained_key_growths_for_test<T>(
+    load: impl FnOnce() -> T,
+) -> (T, [Option<usize>; 2]) {
+    RETAINED_KEY_GROWTHS.with(|slots| {
+        assert_eq!(slots.replace(Some([None; 2])), None, "nested retained key growth probe");
+        let result = load();
+        (result, slots.replace(None).expect("armed retained key growth probe"))
+    })
+}
+#[cfg(test)]
+fn record_retained_key_growth(slot: usize, prior: usize, meter: &ProofMeter) {
+    if !meter.authenticated_reconstruction_cache() || meter.owner_allocations.growth_requests() == prior {
+        return;
+    }
+    RETAINED_KEY_GROWTHS.with(|slots| {
+        if let Some(mut reached) = slots.get() {
+            if reached[slot].is_none() {
+                reached[slot] = Some(prior + 1);
+                slots.set(Some(reached));
+            }
+        }
+    });
+}
+
 fn retained_state(state: &OwnedScopeStateV2, revision: u64,
     meter: &mut ProofMeter) -> Result<OwnedScopeStateV2> {
     let adoptions = retained_rows(&state.adoptions, meter, |a| a.revision <= revision)?;
@@ -1310,14 +1343,28 @@ fn retained_state(state: &OwnedScopeStateV2, revision: u64,
         .compositions
         .iter()
         .filter(|(id, _)| adoptions.iter().any(|a| &a.composition == *id))
-        .map(|(id, v)| (id.clone(), v.clone()))
-        .collect();
+        .map(|(id, v)| {
+            #[cfg(test)]
+            let prior = meter.owner_allocations.growth_requests();
+            let key = id.try_copy_with(&mut meter.owner_allocations);
+            #[cfg(test)]
+            record_retained_key_growth(0, prior, meter);
+            Ok::<_, StoreError>((key?, v.clone()))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
     let layers: BTreeMap<_, _> = state
         .layers
         .iter()
         .filter(|(id, _)| compositions.values().any(|m| m.layers.contains(id)))
-        .map(|(id, v)| (id.clone(), v.clone()))
-        .collect();
+        .map(|(id, v)| {
+            #[cfg(test)]
+            let prior = meter.owner_allocations.growth_requests();
+            let key = id.try_copy_with(&mut meter.owner_allocations);
+            #[cfg(test)]
+            record_retained_key_growth(1, prior, meter);
+            Ok::<_, StoreError>((key?, v.clone()))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
     Ok(OwnedScopeStateV2 {
         version: OWNED_SCOPE_VERSION,
         initializations: retained_rows(&state.initializations, meter, |i| layers.contains_key(&i.layer))?,
