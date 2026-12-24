@@ -69,6 +69,15 @@ impl OwnedExecutionRecipe {
         // Population and FutureWork introduction always come from immutable L.
         &self.initial().proof.request
     }
+    pub fn auxiliaries(&self) -> impl Iterator<Item = &OwnedAuxiliary> {
+        let inherited = match &self.initial().proof.snapshot.scope {
+            ScopeEnvelope::OwnedV2(state) => Some(state),
+            ScopeEnvelope::ScalarV1(_) => None,
+        };
+        self.request().auxiliary.iter().chain(inherited.into_iter()
+            .flat_map(|state| state.layers.values())
+            .flat_map(|layer| layer.request.auxiliary.iter()))
+    }
     pub fn projections(&self) -> &[OwnedProjectionRecipe] {
         match self {
             Self::Initial(p) => &p.proof.report.projections,
@@ -83,7 +92,22 @@ impl OwnedExecutionRecipe {
     }
     pub fn capture_expression(&self, projection: &OwnedProjectionRecipe) -> Result<Expr> {
         match self {
-            Self::Initial(p) => p.metadata.live(projection, &projection.binding),
+            Self::Initial(p) => {
+                // A retained storage selector reads the saved cell once sealed.
+                // Recover its live branch when regenerating a new seal.
+                if projection.baseline.as_ref() == Some(&projection.candidate) {
+                    if let Some(saved) = super::owned_lowering::retained_projection_saved_field(
+                        &projection.candidate, &projection.binding,
+                    ) {
+                        if p.metadata.saved.contains(&saved) {
+                            if let Expr::If { else_value, .. } = &projection.candidate {
+                                return Ok((**else_value).clone());
+                            }
+                        }
+                    }
+                }
+                p.metadata.live(projection, &projection.binding)
+            },
             Self::Transition(p) => {
                 p.continuation
                     .capture_expression(projection, &projection.binding, self.active())

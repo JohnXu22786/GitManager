@@ -321,10 +321,122 @@ impl<'a> AppliedTransitionEvidence<'a> {
         Ok(matched)
     }
 }
+macro_rules! metered_projection {
+    ($prepared:ident, $data:expr, $row:ident, $day:expr, $meter:ident, $metadata:ident) => {{
+        let runtime = LocalRuntime::with_cancellation($meter.cancelled());
+        let mut checks = crate::product_runtime::ProjectionValidation::default();
+        let mut captured = BTreeSet::new();
+        for (i, projection) in $prepared.projections().iter().enumerate() {
+            if !captured.insert(&$metadata.saved[i]) {
+                continue;
+            }
+            let projection_identity = canonical_digest(
+                IdentityDomain::Data,
+                &(projection, $prepared.active()),
+            )?;
+            let row_local = crate::product_store::scope::owned_replay::row_local_projection(
+                &projection.candidate, &projection.binding,
+            )
+                && projection.baseline.as_ref().is_none_or(|baseline|
+                    crate::product_store::scope::owned_replay::row_local_projection(
+                        baseline, &projection.binding,
+                    ));
+            let query_scope = if row_local { None } else {
+                crate::product_store::scope::owned_replay::correlated_query_scope(
+                    projection, $prepared.active(),
+                )
+            };
+            let row_identity = if row_local || query_scope.is_some() {
+                crate::product_store::scope::owned_replay::row_local_projection_identity(
+                    projection, $row,
+                )?
+            } else {
+                canonical_digest(IdentityDomain::Data, $row)?
+            };
+            let data_identity = if row_local {
+                $meter.charge(canonical_bytes(&($data.project_id.clone(), &$data.schema))?.len() as u64)?;
+                canonical_digest(
+                    IdentityDomain::Data,
+                    &("row-local-projection", &$data.project_id, &$data.schema),
+                )?
+            } else if let Some(query_scope) = &query_scope {
+                let row_reference = DataValue::Reference {
+                    entity: $row.entity.clone(),
+                    record: $row.id.clone(),
+                };
+                $meter.charge($data.records.len() as u64)?;
+                let related_records: Vec<_> = $data.records.iter().filter(|record| {
+                    query_scope.get(&record.entity).is_some_and(|fields| fields.iter().any(|field|
+                        record.values.get(field) == Some(&row_reference)
+                    ))
+                }).collect();
+                let scoped = (&$data.project_id, &$data.schema, &$row.entity, &$row.id, &related_records);
+                $meter.charge(canonical_bytes(&scoped)?.len() as u64)?;
+                canonical_digest(IdentityDomain::Data, &scoped)?
+            } else {
+                $meter.charge(canonical_bytes(&(&$data.project_id, &$data.schema, &$data.records))?.len() as u64)?;
+                canonical_digest(
+                    IdentityDomain::Data,
+                    &(&$data.project_id, &$data.schema, &$data.records),
+                )?
+            };
+            let projection_key = (
+                $prepared.target().artifact.program_digest.clone(),
+                0,
+                $day,
+                data_identity,
+                projection_identity,
+                row_identity.clone(),
+            );
+            let value = if let Some(value) = $meter.cached_protected_projection(&projection_key) {
+                $meter.charge(canonical_bytes(&value)?.len() as u64)?;
+                $meter.charge(0)?;
+                value
+            } else {
+                let available = $meter.remaining_for_admission();
+                let limits = $meter.projection_runtime()?;
+                let (value, fuel_used) = runtime.evaluate_record_projection_and_fuel_with(
+                    &mut checks,
+                    limits,
+                    $prepared.target(),
+                    $data,
+                    &history::row_ref($row),
+                    &projection.binding,
+                    &$prepared.capture_expression(projection)?,
+                    &projection.host_value_type,
+                    $day,
+                ).map_err(|error| {
+                    if available < RuntimeLimits::default().fuel
+                        && matches!(&error, crate::product_contract::AdapterError::BudgetExhausted(message)
+                            if message == "evaluation fuel exhausted")
+                    {
+                        crate::product_store::scope::common_fact_admission::refuse(
+                            "budget", "cumulative proof/initialization budget exhausted",
+                        )
+                    } else {
+                        crate::product_store::StoreError::Runtime(error)
+                    }
+                })?;
+                $meter.charge(fuel_used)?;
+                $meter.remember_protected_projection(projection_key, value.clone());
+                value
+            };
+            if $row.values.get(&$metadata.saved[i]) != Some(&value) {
+                return Err(crate::product_store::scope::owned_replay::err(
+                    "saved completion value does not regenerate from its historical frame",
+                ));
+            }
+        }
+    }};
+}
+pub(super) use metered_projection;
+
 macro_rules! protected_row_body {
     ($prepared:ident, $data:expr, $row:ident, $prior:ident, $day:expr, $meter:ident, $evidence:expr, $event:expr, [$($early_success:tt)*], [$($finish:tt)*]) => {
         crate::product_store::scope::owned_replay::protected_row_body!($prepared, $data, $row, $prior, $day, $meter, $evidence, $event,
-            [$($early_success)*], [$($finish)*], metadata, [])
+            [$($early_success)*], [$($finish)*], metadata, [
+                crate::product_store::scope::owned_replay::metered_projection!($prepared, $data, $row, $day, $meter, metadata);
+            ])
     };
     ($prepared:ident, $data:expr, $row:ident, $prior:ident, $day:expr, $meter:ident, $evidence:expr, $event:expr, [$($early_success:tt)*], [$($finish:tt)*], $metadata:ident, [$($projection:tt)*]) => {{
     let proof = &$prepared.initial().proof;
@@ -387,109 +499,7 @@ macro_rules! protected_row_body {
             None => false,
         };
         if !reused_projection {
-            let runtime = LocalRuntime::with_cancellation($meter.cancelled());
-            let mut checks = crate::product_runtime::ProjectionValidation::default();
-            let mut captured = BTreeSet::new();
-            for (i, projection) in $prepared.projections().iter().enumerate() {
-                if !captured.insert(&$metadata.saved[i]) {
-                    continue;
-                }
-                let projection_identity = canonical_digest(
-                    IdentityDomain::Data,
-                    &(projection, $prepared.active()),
-                )?;
-                let row_local = crate::product_store::scope::owned_replay::row_local_projection(
-                    &projection.candidate, &projection.binding,
-                )
-                    && projection.baseline.as_ref().is_none_or(|baseline|
-                        crate::product_store::scope::owned_replay::row_local_projection(
-                            baseline, &projection.binding,
-                        ));
-                let query_scope = if row_local { None } else {
-                    crate::product_store::scope::owned_replay::correlated_query_scope(
-                        projection, $prepared.active(),
-                    )
-                };
-                let row_identity = if row_local || query_scope.is_some() {
-                    crate::product_store::scope::owned_replay::row_local_projection_identity(
-                        projection, $row,
-                    )?
-                } else {
-                    canonical_digest(IdentityDomain::Data, $row)?
-                };
-                let data_identity = if row_local {
-                    $meter.charge(canonical_bytes(&($data.project_id.clone(), &$data.schema))?.len() as u64)?;
-                    canonical_digest(
-                        IdentityDomain::Data,
-                        &("row-local-projection", &$data.project_id, &$data.schema),
-                    )?
-                } else if let Some(query_scope) = &query_scope {
-                    let row_reference = DataValue::Reference {
-                        entity: $row.entity.clone(),
-                        record: $row.id.clone(),
-                    };
-                    let related_records: Vec<_> = $data.records.iter().filter(|record| {
-                        query_scope.get(&record.entity).is_some_and(|fields| fields.iter().any(|field|
-                            record.values.get(field) == Some(&row_reference)
-                        ))
-                    }).collect();
-                    let scoped = (&$data.project_id, &$data.schema, &$row.entity, &$row.id, &related_records);
-                    $meter.charge(canonical_bytes(&scoped)?.len() as u64)?;
-                    canonical_digest(IdentityDomain::Data, &scoped)?
-                } else {
-                    $meter.charge(canonical_bytes(&(&$data.project_id, &$data.schema, &$data.records))?.len() as u64)?;
-                    canonical_digest(
-                        IdentityDomain::Data,
-                        &(&$data.project_id, &$data.schema, &$data.records),
-                    )?
-                };
-                let projection_key = (
-                    $prepared.target().artifact.program_digest.clone(),
-                    0,
-                    $day,
-                    data_identity,
-                    projection_identity,
-                    row_identity.clone(),
-                );
-                let value = if let Some(value) = $meter.cached_protected_projection(&projection_key) {
-                    $meter.charge(canonical_bytes(&value)?.len() as u64)?;
-                    $meter.charge(0)?;
-                    value
-                } else {
-                    let available = $meter.remaining_for_admission();
-                    let limits = $meter.projection_runtime()?;
-                    let (value, fuel_used) = runtime.evaluate_record_projection_and_fuel_with(
-                        &mut checks,
-                        limits,
-                        $prepared.target(),
-                        $data,
-                        &history::row_ref($row),
-                        &projection.binding,
-                        &$prepared.capture_expression(projection)?,
-                        &projection.host_value_type,
-                        $day,
-                    ).map_err(|error| {
-                        if available < RuntimeLimits::default().fuel
-                            && matches!(&error, crate::product_contract::AdapterError::BudgetExhausted(message)
-                                if message == "evaluation fuel exhausted")
-                        {
-                            crate::product_store::scope::common_fact_admission::refuse(
-                                "budget", "cumulative proof/initialization budget exhausted",
-                            )
-                        } else {
-                            crate::product_store::StoreError::Runtime(error)
-                        }
-                    })?;
-                    $meter.charge(fuel_used)?;
-                    $meter.remember_protected_projection(projection_key, value.clone());
-                    value
-                };
-                if $row.values.get(&$metadata.saved[i]) != Some(&value) {
-                    return Err(crate::product_store::scope::owned_replay::err(
-                        "saved completion value does not regenerate from its historical frame",
-                    ));
-                }
-            }
+            $($projection)*
         }
     } else {
         if $prepared.completed($row)?
@@ -509,8 +519,8 @@ pub(super) fn row_local_projection(expression: &Expr, binding: &str) -> bool {
     match expression {
         Expr::Literal { .. } | Expr::State { .. } | Expr::Today => true,
         Expr::Variable { name } => name == binding,
-        Expr::Field { record, .. }
-        | Expr::Lower { value: record }
+        Expr::Field { record, .. } => matches!(record.as_ref(), Expr::Variable { name } if name == binding),
+        Expr::Lower { value: record }
         | Expr::Not { value: record } => row_local_projection(record, binding),
         Expr::Equal { left, right }
         | Expr::Less { left, right }
@@ -625,13 +635,13 @@ fn collect_bound_record_fields(expression: &Expr, binding: &str, fields: &mut BT
                 collect_bound_record_fields(&key.value, binding, fields);
             }
         }
+        Expr::Count { items } => collect_bound_record_fields(items, binding, fields),
         Expr::Literal { .. }
         | Expr::Variable { .. }
         | Expr::State { .. }
         | Expr::Today
         | Expr::Filter { .. }
         | Expr::Map { .. }
-        | Expr::Count { .. }
         | Expr::Any { .. }
         | Expr::All { .. }
         | Expr::Sum { .. }
@@ -757,6 +767,8 @@ fn collect_correlated_queries(
             ..
         } => {
             if binding == row_binding
+                || !collect_correlated_queries(predicate, row_binding, &mut BTreeMap::new())
+                || sort.iter().any(|key| !collect_correlated_queries(&key.value, row_binding, &mut BTreeMap::new()))
                 || contains_query(predicate)
                 || sort.iter().any(|key| contains_query(&key.value))
             {
@@ -768,10 +780,8 @@ fn collect_correlated_queries(
             scopes.entry(entity.clone()).or_default().insert(field);
             true
         }
-        Expr::Count { items }
-        | Expr::Any { items, .. }
-        | Expr::All { items, .. }
-        | Expr::Sum { items, .. } => collect_correlated_queries(items, row_binding, scopes),
+        Expr::Any { .. } | Expr::All { .. } | Expr::Sum { .. } => false,
+        Expr::Count { items } => collect_correlated_queries(items, row_binding, scopes),
         Expr::Equal { left, right }
         | Expr::Less { left, right }
         | Expr::Add { left, right }
@@ -808,8 +818,8 @@ fn collect_correlated_queries(
         Expr::And { values } | Expr::Or { values } => values
             .iter()
             .all(|value| collect_correlated_queries(value, row_binding, scopes)),
-        Expr::Field { record, .. }
-        | Expr::Lower { value: record }
+        Expr::Field { record, .. } => matches!(record.as_ref(), Expr::Variable { .. }),
+        Expr::Lower { value: record }
         | Expr::Not { value: record } => collect_correlated_queries(record, row_binding, scopes),
         Expr::Filter { .. } | Expr::Map { .. } | Expr::Contains { .. } => false,
         Expr::Literal { .. } | Expr::Variable { .. } | Expr::State { .. } | Expr::Today => true,
@@ -967,6 +977,14 @@ mod projection_memo_tests {
             row_local_projection_identity(&query_projection, &row(9, "open", "later")).unwrap(),
             "correlated-query row reads must be bound into the projection memo key",
         );
+        let counted = OwnedProjectionRecipe {
+            candidate: Expr::Count { items: Box::new(query_projection.candidate.clone()) },
+            ..query_projection
+        };
+        assert_ne!(
+            row_local_projection_identity(&counted, &row(8, "done", "later")).unwrap(),
+            row_local_projection_identity(&counted, &row(8, "open", "later")).unwrap(),
+        );
     }
 
     #[test]
@@ -1084,10 +1102,7 @@ pub(super) fn protected_row_with_evidence(
 
 pub(super) fn owned_entity(prepared: &OwnedExecutionRecipe, entity: &str) -> bool {
     entity == prepared.metadata().root
-        || prepared
-            .request()
-            .auxiliary
-            .iter()
+        || prepared.auxiliaries()
             .any(|a| a.entity == entity)
 }
 pub(super) fn event_revision(prepared: &OwnedExecutionRecipe, values: &Values, previous: u64) -> Result<u64> {
@@ -1205,10 +1220,7 @@ macro_rules! recipe_history_body {
         for change in &$event.changes {
             $meter.charge(1)?;
             if !$prepared.active()
-                && $prepared
-                    .request()
-                    .auxiliary
-                    .iter()
+                && $prepared.auxiliaries()
                     .any(|a| a.entity == change.entity)
             {
                 return Err(crate::product_store::scope::owned_replay::err("inactive producer mutated dormant auxiliary history"));
@@ -1285,10 +1297,7 @@ macro_rules! recipe_history_body {
             if $row.entity == $prepared.metadata().root {
                 $($row_call)*
             }
-            for auxiliary in $prepared
-                .request()
-                .auxiliary
-                .iter()
+            for auxiliary in $prepared.auxiliaries()
                 .filter(|a| a.entity == $row.entity)
             {
                 let Some(DataValue::Reference { entity, record }) =
@@ -1453,6 +1462,14 @@ impl OwnedExecutionContext {
             preparation_cancelled: None,
         })
     }
+    pub(super) fn for_lifecycle(snapshot: &ProjectSnapshot, meter: &mut ProofMeter) -> Result<Self> {
+        Ok(Self {
+            snapshot: snapshot.clone(),
+            registry: meter.predecessor(snapshot)?,
+            budget: ProofBudget::default(),
+            prepared_target: None, proposed_graph: None, preparation_cancelled: None,
+        })
+    }
     pub(crate) fn from_validated_registry(
         validated: &super::ValidatedOwnedSnapshot,
     ) -> Result<Self> {
@@ -1586,15 +1603,20 @@ impl OwnedExecutionContext {
                 && self.prepared(target)?.is_some())
     }
     fn prepared(&self, target: &CapturedProgram) -> Result<Option<&OwnedExecutionRecipe>> {
+        Ok(self.prepared_entry(target)?.map(|(_, recipe)| recipe))
+    }
+    fn prepared_entry(
+        &self, target: &CapturedProgram,
+    ) -> Result<Option<(&Digest, &OwnedExecutionRecipe)>> {
         target.validate()?;
         if target.binding.project_id != self.snapshot.data.project_id {
             return Err(err("foreign replay source"));
         }
-        if let Some(recipe) = self.registry.recipes.get(&revision(target)?) {
+        if let Some((key, recipe)) = self.registry.recipes.get_key_value(&revision(target)?) {
             if recipe.target() != target {
                 return Err(err("owned source/provenance differs"));
             }
-            Ok(Some(recipe))
+            Ok(Some((key, recipe)))
         } else {
             compiler::reject_reserved(&target.program)?;
             Ok(None)
@@ -1886,7 +1908,13 @@ impl OwnedExecutionContext {
         let Some(current) = self.registry.recipes.get(&self.snapshot.active_revision) else {
             return Ok(result);
         };
-        let original = current.initial();
+        // An inherited seal in a later seed does not change its provenance.
+        let first = self.registry.epochs.iter()
+            .filter_map(|epoch| self.registry.recipes.get(&epoch.output))
+            .find(|recipe| recipe.metadata().sealed == current.metadata().sealed
+                && recipe.metadata().origin == current.metadata().origin)
+            .ok_or_else(|| err("original capture recipe missing"))?;
+        let original = first.initial();
         for row in self
             .snapshot
             .data
@@ -1947,8 +1975,7 @@ impl OwnedExecutionContext {
                 }
                 producers[0]
             } else {
-                self.registry.recipes.values().find(|r| matches!(r, OwnedExecutionRecipe::Initial(p) if p.metadata == original.metadata))
-                    .ok_or_else(|| err("original capture recipe missing"))?
+                first
             };
             let day = match row.values.get(&producer.metadata().day) {
                 Some(DataValue::Date { days }) => *days,
@@ -2000,6 +2027,12 @@ impl OwnedExecutionContext {
         graph: &DecisionGraph,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Box<dyn crate::product_runtime::ReplayAdmission>> {
+        Ok(self.begin_replay_metered(target, scenario, graph, self.meter(cancelled)?)?)
+    }
+    pub(super) fn begin_replay_metered(
+        &self, target: &CapturedProgram, scenario: &ScenarioSpec, graph: &DecisionGraph,
+        mut meter: ProofMeter,
+    ) -> Result<Box<OwnedRunAdmission>> {
         let historical = self.registry.recipes.values().any(|recipe| {
             let basis = recipe.basis();
             graph == &basis.decisions
@@ -2012,7 +2045,7 @@ impl OwnedExecutionContext {
         if !self.permits_graph(graph) && !historical {
             return Err(err("replay graph differs from authenticated context"));
         }
-        let mut meter = self.meter(cancelled)?;
+        meter.charge(0)?;
         meter.charge(canonical_bytes(&(scenario, graph))?.len() as u64)?;
         self.verify_seed_with_meter(target, &scenario.seed, scenario.clock_day, &mut meter)?;
         let operations = self.operation_ids(target, scenario)?;
@@ -2027,6 +2060,7 @@ impl OwnedExecutionContext {
             initial_frame: (scenario.seed.clone(), scenario.clock_day),
             operations,
             allow_unregistered_candidate: false,
+            checked_retained_target: None,
             meter: std::sync::Mutex::new(meter),
         }))
     }
@@ -2039,8 +2073,8 @@ impl OwnedExecutionContext {
         scenario: &ScenarioSpec,
         graph: &DecisionGraph,
         request: &OwnedPreviewRequest,
-        cancelled: Arc<AtomicBool>,
-    ) -> Result<Box<dyn crate::product_runtime::ReplayAdmission>> {
+        mut meter: ProofMeter,
+    ) -> Result<Box<OwnedRunAdmission>> {
         if graph != &self.snapshot.decisions
             || scenario.seed != self.snapshot.data
             || scenario.session != self.snapshot.session
@@ -2049,7 +2083,7 @@ impl OwnedExecutionContext {
         {
             return Err(err("append-only candidate replay frame differs from current owned basis"));
         }
-        let mut meter = self.meter(cancelled)?;
+        meter.charge(0)?;
         let active = self.snapshot.program()?;
         compiler::validate_owned_append_only_candidate(
             active,
@@ -2073,6 +2107,7 @@ impl OwnedExecutionContext {
             initial_frame: (scenario.seed.clone(), scenario.clock_day),
             operations,
             allow_unregistered_candidate: true,
+            checked_retained_target: None,
             meter: std::sync::Mutex::new(meter),
         }))
     }
@@ -2086,6 +2121,16 @@ impl OwnedExecutionContext {
         ScenarioSpec,
         Box<dyn crate::product_runtime::ReplayAdmission>,
     )> {
+        let (actual, admission) = self.retained_run(token, target, graph, cancelled)?;
+        Ok((actual, Box::new(admission)))
+    }
+    fn retained_run(
+        &self,
+        token: &super::replay::RetainedScene,
+        target: &CapturedProgram,
+        graph: &DecisionGraph,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<(ScenarioSpec, OwnedRunAdmission)> {
         let mut meter = self.meter(cancelled)?;
         if token.snapshot() != &canonical_digest(IdentityDomain::Data, &self.snapshot)?
             || !self.permits_graph(graph)
@@ -2097,8 +2142,8 @@ impl OwnedExecutionContext {
                 "retained scene snapshot, graph, decision or target changed",
             ));
         }
-        let recipe = self
-            .prepared(target)?
+        let (target_key, recipe) = self
+            .prepared_entry(target)?
             .ok_or_else(|| err("retained target recipe missing"))?;
         let original = token.scenario();
         original.validate(&token.program().program)?;
@@ -2207,14 +2252,50 @@ impl OwnedExecutionContext {
             initial_frame: (seed, original.clock_day),
             operations,
             allow_unregistered_candidate: false,
+            checked_retained_target: Some(CheckedRetainedTarget {
+                key: target_key.clone(),
+                registry: Arc::clone(&self.registry),
+            }),
             meter: std::sync::Mutex::new(meter),
         };
-        Ok((actual, Box::new(admission)))
+        Ok((actual, admission))
     }
 }
+// Only the retained-scene mint owns this call-local proof. It binds the
+// exact immutable registry and its already validated authoritative entry.
+// Never transfer it across replay admissions or rebuilds.
+struct CheckedRetainedTarget {
+    key: Digest,
+    registry: Arc<owned_persist::ReconstructedOwned>,
+}
+impl CheckedRetainedTarget {
+    fn recipe<'a>(
+        &self, context: &'a OwnedExecutionContext, target: &CapturedProgram,
+    ) -> Result<&'a OwnedExecutionRecipe> {
+        if !Arc::ptr_eq(&self.registry, &context.registry) {
+            return Err(err("retained replay registry changed"));
+        }
+        let recipe = context.registry.recipes.get(&self.key)
+            .ok_or_else(|| err("retained target recipe missing"))?;
+        if recipe.target() != target {
+            return Err(err("owned source/provenance differs"));
+        }
+        Ok(recipe)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CHECKED_RETAINED_REPLAY_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+#[cfg(test)]
+pub(crate) fn checked_retained_replay_counts() -> (usize, usize) {
+    CHECKED_RETAINED_REPLAY_COUNTS.with(std::cell::Cell::get)
+}
+
 /// This run owns the same live meter used for historical authentication. The
 /// isolated suffix uses original replay operation IDs, never durable receipts.
-struct OwnedRunAdmission {
+pub(super) struct OwnedRunAdmission {
     context: OwnedExecutionContext,
     target: CapturedProgram,
     scenario: ScenarioSpec,
@@ -2222,7 +2303,8 @@ struct OwnedRunAdmission {
     initial_frame: (DataSnapshot, i32),
     operations: Vec<Id>,
     allow_unregistered_candidate: bool,
-    meter: std::sync::Mutex<ProofMeter>,
+    checked_retained_target: Option<CheckedRetainedTarget>,
+    pub(super) meter: std::sync::Mutex<ProofMeter>,
 }
 impl crate::product_runtime::ReplayAdmission for OwnedRunAdmission {
     fn begin_replay(
@@ -2268,7 +2350,15 @@ impl crate::product_runtime::ReplayAdmission for OwnedRunAdmission {
                 "Owned replay seed frame changed".into(),
             ));
         }
-        self.validate_state(target, data, day)
+        self.validate_state(target, data, day)?;
+        #[cfg(test)]
+        if self.checked_retained_target.is_some() {
+            CHECKED_RETAINED_REPLAY_COUNTS.with(|cell| {
+                let (seed, all) = cell.get();
+                cell.set((seed + 1, all));
+            });
+        }
+        Ok(())
     }
     fn validate_state(
         &self,
@@ -2287,7 +2377,10 @@ impl crate::product_runtime::ReplayAdmission for OwnedRunAdmission {
             meter.charge(1)?;
             if self.allow_unregistered_candidate {
                 data.validate()?;
-            } else if let Some(recipe) = self.context.prepared(target)? {
+            } else if let Some(recipe) = match &self.checked_retained_target {
+                Some(checked) => Some(checked.recipe(&self.context, target)?),
+                None => self.context.prepared(target)?,
+            } {
                 validate_recipe_history_from(
                     recipe,
                     &self.initial_frame.0,
@@ -2296,6 +2389,13 @@ impl crate::product_runtime::ReplayAdmission for OwnedRunAdmission {
                     day,
                     &mut meter,
                 )?;
+                #[cfg(test)]
+                if self.checked_retained_target.is_some() {
+                    CHECKED_RETAINED_REPLAY_COUNTS.with(|cell| {
+                        let (seed, all) = cell.get();
+                        cell.set((seed, all + 1));
+                    });
+                }
             } else {
                 data.validate()?;
             }
@@ -2303,4 +2403,71 @@ impl crate::product_runtime::ReplayAdmission for OwnedRunAdmission {
         })();
         checked.map_err(|e: StoreError| AdapterError::Unsupported(e.to_string()))
     }
+}
+
+#[cfg(test)]
+pub(crate) fn assert_checked_retained_target_parity_for_test(
+    snapshot: &ProjectSnapshot, token: &super::replay::RetainedScene,
+) -> Result<()> {
+    use crate::product_runtime::ReplayAdmission;
+    use std::sync::atomic::Ordering;
+
+    let context = OwnedExecutionContext::new(snapshot)?;
+    let target = snapshot.program()?;
+    let graph = &snapshot.decisions;
+    let left_cancelled = Arc::new(AtomicBool::new(false));
+    let right_cancelled = Arc::new(AtomicBool::new(false));
+    let (actual, checked) = context.retained_run(token, target, graph, left_cancelled.clone())?;
+    let (ordinary, mut original) =
+        context.retained_run(token, target, graph, right_cancelled.clone())?;
+    assert_eq!(actual, ordinary);
+    let proof = original.checked_retained_target.take().expect("real retained proof");
+    let other_context = OwnedExecutionContext::new(snapshot)?;
+    assert!(proof.recipe(&other_context, target).is_err(),
+        "equivalent content reconstructed into a new registry is not the same authority");
+    let assert_results = |a: std::result::Result<(), AdapterError>,
+                          b: std::result::Result<(), AdapterError>, accepted| {
+        assert_eq!(a.is_ok(), accepted);
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        assert_eq!(checked.meter.lock().unwrap().remaining_for_admission(),
+                   original.meter.lock().unwrap().remaining_for_admission());
+    };
+    assert_results(
+        checked.validate_seed(target, &actual.seed, actual.clock_day),
+        original.validate_seed(target, &actual.seed, actual.clock_day), true,
+    );
+    let mut changed_source = target.clone();
+    changed_source.source_bytes.push(b' ');
+    assert_eq!(changed_source.artifact, target.artifact);
+    assert_results(
+        checked.validate_state(&changed_source, &actual.seed, actual.clock_day),
+        original.validate_state(&changed_source, &actual.seed, actual.clock_day), false,
+    );
+    assert_results(
+        checked.validate_seed(target, &actual.seed, actual.clock_day - 1),
+        original.validate_seed(target, &actual.seed, actual.clock_day - 1), false,
+    );
+    let mut changed_state = actual.seed.clone();
+    let owned = changed_state.records.iter_mut().find(|row| row.values.keys().any(|k|
+        k.starts_with(crate::product_runtime::PROTECTED_FIELD_PREFIX)))
+        .expect("retained owned scene with protected records");
+    owned.revision += 1;
+    changed_state.validate()?;
+    assert_results(
+        checked.validate_state(target, &changed_state, actual.clock_day),
+        original.validate_state(target, &changed_state, actual.clock_day), false,
+    );
+    left_cancelled.store(true, Ordering::Relaxed);
+    right_cancelled.store(true, Ordering::Relaxed);
+    let left = checked.validate_state(target, &changed_state, actual.clock_day);
+    let right = original.validate_state(target, &changed_state, actual.clock_day);
+    assert!(format!("{left:?}").contains("cancelled or cumulative elapsed budget exhausted"));
+    assert_results(left, right, false);
+    left_cancelled.store(false, Ordering::Relaxed);
+    right_cancelled.store(false, Ordering::Relaxed);
+    assert_results(
+        checked.validate_state(target, &actual.seed, actual.clock_day),
+        original.validate_state(target, &actual.seed, actual.clock_day), true,
+    );
+    Ok(())
 }

@@ -16,7 +16,7 @@ pub(super) fn into_store_error(error: DecisionError) -> StoreError {
 // Lexical sharing preserves the ordinary callback's complete semantic order.
 macro_rules! locked_verification_body {
     ($engine:ident, $store:ident, $current:ident, $fresh:ident, $next:ident, $plan:ident,
-     $candidate:ident, $change:ident, $check:ident, $ids:ident, [$($policy:tt)*], [$($export:tt)*]) => {{
+     $candidate:ident, $change:ident, $check:ident, $ids:ident, $locked:expr, [$($policy:tt)*], [$($export:tt)*]) => {{
                         #[cfg(test)]
                         crate::product_store::scope::adoption_diagnostic::phase(
                             crate::product_store::scope::adoption_diagnostic::Phase::WithdrawalGraph,
@@ -45,7 +45,7 @@ macro_rules! locked_verification_body {
                         crate::product_store::scope::adoption_diagnostic::phase(
                             crate::product_store::scope::adoption_diagnostic::Phase::RemainingReplay,
                         );
-                        let report = $engine.check_bound($next, $fresh.target(), &$change.mappings)?;
+                        let report = $engine.check_bound_at_current($next, $fresh.target(), &$change.mappings, $locked)?;
                         if report.disposition != CheckDisposition::Ready {
                             return Err(DecisionError::Unverified(
                                 "owned transition fails independent remaining-intention replay"
@@ -405,7 +405,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                 &change.prepared,
                 &change.decisions,
                 self.runtime.cancellation_token(),
-                |current, fresh, next, plan, candidate, check, archive_policy, candidate_registry, validated_candidate| {
+                |current, fresh, next, plan, candidate, check, archive_policy, candidate_registry, validated_candidate, locked_current| {
                     #[cfg(test)]
                     crate::product_store::scope::adoption_diagnostic::phase(
                         crate::product_store::scope::adoption_diagnostic::Phase::CallbackBinding,
@@ -421,11 +421,10 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                             "owned transition rehearsal changed".into(),
                         ));
                     }
+                    let verified = candidate_registry(check)?;
+                    let candidate_registry = &verified;
                     if let Some(capsule) = archive_policy {
                         check.charge(const { policy_frame_continuation_payment::<R>() })?;
-                        let candidate_registry = candidate_registry.ok_or_else(|| {
-                            StoreError::Invalid("withdrawal candidate lacks its verified registry".into())
-                        })?;
                         let capture = RecordContinuationCapture {
                             engine: self, store, current, fresh, next, plan, candidate,
                             candidate_registry, validated_candidate, change, capsule,
@@ -436,7 +435,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                         return capsule.with_policy_frame_recorder(check, dispatch);
                     }
                     let mut verify = || -> Result<()> {
-                        locked_verification_body!(self, store, current, fresh, next, plan, candidate, change, check, ids, [
+                        locked_verification_body!(self, store, current, fresh, next, plan, candidate, change, check, ids, locked_current, [
                             let ids = owned_policy::check_withdrawal(&self.archive, check)
                                 .map_err(into_store_error)?;
                         ], [
@@ -445,10 +444,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                             IntentArchive::new(store.clone())
                                 .export_for_locked_withdrawal(candidate, capsule)?;
                         } else {
-                            let registry = candidate_registry.ok_or_else(|| StoreError::Invalid(
-                                "owned transition candidate lacks its verified registry".into(),
-                            ))?;
-                            let archive = crate::product_store::scope::validated_archive(candidate, registry.clone());
+                            let archive = crate::product_store::scope::validated_archive(candidate, candidate_registry.clone());
                             let (_, validated) = IntentArchive::new(store.clone())
                                 .export_for_validated_with_snapshot(candidate, Some(&archive))?;
                             *validated_candidate = validated;

@@ -56,6 +56,12 @@ pub(crate) struct ProofMeter {
     source_continuations:
         BTreeMap<Digest, (super::owned_continuation::VerifiedSourceContinuation, u64)>,
     authenticated_reconstruction: bool,
+    predecessor: Option<Arc<super::owned_persist::ReconstructedOwned>>,
+    pub(super) epoch_buffer: Vec<super::owned_epoch::OwnedProducerEpoch>,
+    // This is allocation refusal, not a second proof-work budget. Nested
+    // reconstruction carries the cursor with the meter and restores it even
+    // on failure before the caller can retry.
+    pub(super) history_allocations: crate::product_alloc::AllocationContext,
     protected_projections: BTreeMap<(Digest, u64, i32, Digest, Digest, Digest), DataValue>,
     #[cfg(test)]
     adoption_diagnostic: (u64, u8, u32, u8),
@@ -78,12 +84,46 @@ impl ProofMeter {
             additional_cancelled: None,
             source_continuations: BTreeMap::new(),
             authenticated_reconstruction: false,
+            epoch_buffer: Vec::new(),
+            history_allocations: crate::product_alloc::AllocationContext::new(),
+            predecessor: None,
             protected_projections: BTreeMap::new(),
             #[cfg(test)]
             adoption_diagnostic: adoption_diagnostic::meter(std::panic::Location::caller()),
         };
         result.charge(1)?;
         Ok(result)
+    }
+    pub(super) fn predecessor(&mut self, snapshot: &ProjectSnapshot)
+        -> AdmissionResult<Arc<super::owned_persist::ReconstructedOwned>>
+    {
+        self.charge(1)?;
+        if let Some(registry) = &self.predecessor {
+            if registry.check_snapshot(snapshot).is_ok() {
+                return Ok(Arc::clone(registry));
+            }
+        }
+        let registry = Arc::new(super::owned_persist::reconstruct(snapshot, self)?);
+        self.predecessor = Some(Arc::clone(&registry));
+        Ok(registry)
+    }
+
+    // Move the live budget into an owned replay admission. The caller cannot
+    // spend from the empty placeholder while the admission holds the meter.
+    pub(super) fn take_for_replay(&mut self) -> AdmissionResult<Self> {
+        self.charge(1)?;
+        let empty = Self {
+            left: 0, started: self.started, millis: self.millis,
+            cancelled: self.cancelled.clone(),
+            additional_cancelled: self.additional_cancelled.clone(),
+            source_continuations: BTreeMap::new(), authenticated_reconstruction: false,
+            epoch_buffer: Vec::new(),
+            history_allocations: crate::product_alloc::AllocationContext::new(),
+            predecessor: None, protected_projections: BTreeMap::new(),
+            #[cfg(test)]
+            adoption_diagnostic: self.adoption_diagnostic,
+        };
+        Ok(std::mem::replace(self, empty))
     }
     pub(super) fn watch_cancellation(&mut self, token: &Arc<AtomicBool>) {
         self.additional_cancelled = Some(token.clone());
@@ -120,6 +160,11 @@ impl ProofMeter {
                 .entry(key)
                 .or_insert((proof, replay_cost));
         }
+    }
+    // A fallback verifies an independent full policy loop. Its fuel must
+    // not depend on projections cached by an earlier source or reconstruction.
+    pub(super) fn begin_policy_frames(&mut self) {
+        self.protected_projections.clear();
     }
     pub(super) fn cached_protected_projection(
         &self,
@@ -572,7 +617,13 @@ pub(super) fn derive_initial_for_decision(
     accepted: &super::owned_lifecycle::AcceptedPreviewLifecycle,
     meter: &mut ProofMeter,
 ) -> AdmissionResult<(VerifiedOwnedPreviewPlan, InitialLimitsProfile)> {
-    snapshot.validate()?;
+    if matches!(&snapshot.scope, ScopeEnvelope::OwnedV2(state) if !state.layers.is_empty()) {
+        meter.charge(0)?;
+        snapshot.validate_container()?;
+        meter.predecessor(snapshot)?;
+    } else {
+        snapshot.validate()?;
+    }
     let (inventory, baseline, capture_reuse) = authenticate_inner_with_baseline(snapshot, candidate, request, meter, false)?;
     let mut profile = InitialLimitsProfile::new(meter)?;
     accepted.verify_profiled(snapshot, candidate, request, meter, Some(&mut profile))?;
@@ -773,7 +824,7 @@ fn finish_derived_plan_profiled(
     let (certificates, projections, comparison) =
         super::common_fact_rules::verify_from_baseline(baseline, candidate, request, &inventory, &snapshot.data, meter)?;
     meter.charge(INITIAL_CAPTURE_PROFILE_TRANSPORT)?;
-    let exact_reuse = if let Some(reuse) = capture_reuse.filter(|reuse| reuse.projections == projections) {
+    let exact_reuse = if let Some(reuse) = capture_reuse.filter(|reuse| profile.is_none() && reuse.projections == projections) {
         if selected_roots_are_unfinished_for_reuse(&snapshot.data, request, meter)? {
             Some(reuse)
         } else {

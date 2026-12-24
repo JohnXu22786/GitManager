@@ -148,7 +148,21 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     )
     .unwrap();
     let accepted = host.synthetic_operator_accept_for_test(&store).unwrap();
-    let (continuation, report) = owned_recovery_fixture::engine(&store)
+    let live_path = _dir.path().join("store");
+    let original_pointer = std::fs::read(live_path.join("CURRENT")).unwrap();
+    let engine = owned_recovery_fixture::engine(&store);
+    let stopped = Arc::new(AtomicBool::new(true));
+    let cancelled = engine.prepare_owned_change(
+        &store, &candidate, &request, &accepted, "owned-continuation",
+        ProofBudget::default(), stopped.clone(),
+    );
+    assert!(matches!(cancelled, Err(product_decisions::DecisionError::Store(
+        product_store::StoreError::Invalid(ref cause)))
+        if cause == "Common factual admission: budget: cancelled or cumulative elapsed budget exhausted"));
+    assert_eq!(std::fs::read(live_path.join("CURRENT")).unwrap(), original_pointer);
+    assert_eq!(ProductStore::open(&live_path).unwrap().load().unwrap(), before);
+    stopped.store(false, std::sync::atomic::Ordering::Release);
+    let (continuation, report) = engine
         .prepare_owned_change(
             &store,
             &candidate,
@@ -156,7 +170,7 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
             &accepted,
             "owned-continuation",
             ProofBudget::default(),
-            cancel(),
+            stopped,
         )
         .unwrap();
     // Existing committed decisions replay against the validated candidate.
@@ -288,6 +302,27 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
         assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
         assert_eq!(recovered.load().unwrap(), committed);
     }
+    // A new handle cannot use the verified registry from open_verified.
+    let cold = || ProductStore::open(recovery.path().join("recovered")).unwrap();
+    let mut cold_context = product_alloc::AllocationContext::new();
+    assert_eq!(cold().load_with_allocation_context(&mut cold_context).unwrap(), committed);
+    let cold_growths = cold_context.growth_requests();
+    assert!(cold_growths > growths, "cold reconstruction must reserve producer epochs");
+    for nth in growths + 1..=cold_growths {
+        let mut failing = product_alloc::AllocationContext::fail_nth_growth(
+            std::num::NonZeroUsize::new(nth).unwrap(), true,
+        );
+        let handle = cold();
+        assert!(matches!(
+            handle.load_with_allocation_context(&mut failing),
+            Err(product_store::StoreError::PointerCodec(
+                product_store::PointerCodecFailure::Allocation(failure)
+            )) if failure.kind == product_alloc::AllocationFailureKind::Injected
+                && failure.site == product_alloc::AllocationSite::Vector
+        ));
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+        assert_eq!(handle.load().unwrap(), committed);
+    }
     let original_member_key = owned_recovery_fixture::member_key(&committed);
     owned_recovery_fixture::add(&recovered, "post-recovery-add", "cold-reopen-job");
     let applied = recovered.load().unwrap();
@@ -306,5 +341,75 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
             .unwrap(),
         applied
     );
+    // A second restore isolates the unprimed production path from everything
+    // above. In particular, do not call load() before apply(): both the
+    // verified opener and the fixture add() helper would prime the registry.
+    let cold_path = recovery.path().join("unprimed");
+    let created = backup.recover_tool(&cold_path, &recent, 2).unwrap();
+    assert!(created.registration.is_ok());
+    drop(created);
+    let pointer = cold_path.join("CURRENT");
+    let initial_pointer = std::fs::read(&pointer).unwrap();
+    let input = |title: &str| owned_recovery_fixture::invoke(
+        "add", [("title".into(), owned_recovery_fixture::value(title))].into(),
+    );
+    // Decode on separate fresh handles so the first real action below still
+    // starts cold. The JSON cursor belongs to the decoder, not CURRENT/epochs.
+    let mut sizes = product_alloc::AllocationContext::new();
+    assert_eq!(ProductStore::open(&cold_path).unwrap().load_with_decode_contexts(
+        &mut product_alloc::AllocationContext::new(), &mut sizes).unwrap(), committed);
+    let nested = sizes.growth_requests();
+    assert!(nested > 3, "real multi-layer JSON must grow nested fields and arrays");
+    for n in [1, nested / 2, nested] {
+        let reader = ProductStore::open(&cold_path).unwrap();
+        let mut refused = product_alloc::AllocationContext::fail_nth_growth(
+            std::num::NonZeroUsize::new(n).unwrap(), false);
+        assert!(matches!(reader.load_with_decode_contexts(
+            &mut product_alloc::AllocationContext::new(), &mut refused),
+            Err(product_store::StoreError::PointerCodec(
+                product_store::PointerCodecFailure::Allocation(f))) if
+                f.kind == product_alloc::AllocationFailureKind::Injected));
+        assert_eq!(refused.growth_requests(), n);
+        assert_eq!(std::fs::read(&pointer).unwrap(), initial_pointer);
+        assert_eq!(reader.load_with_decode_contexts(
+            &mut product_alloc::AllocationContext::new(), &mut refused).unwrap(), committed);
+    }
+    let handle = ProductStore::open(&cold_path).unwrap();
+    let first = handle.apply(committed.revision, "unprimed-first",
+        &input("unprimed-first-job"), RuntimeLimits::default()).unwrap();
+    drop(handle);
+    assert_ne!(std::fs::read(&pointer).unwrap(), initial_pointer);
+    assert_eq!(&first.data.events[..committed.data.events.len()], committed.data.events.as_slice());
+    assert!(first.data.events.len() > committed.data.events.len());
+    assert_eq!(first.data.events.last().unwrap().program,
+        first.program().unwrap().artifact.program_digest);
+    assert_eq!(first.scope, committed.scope);
+    assert_eq!(first.adoptions, committed.adoptions);
+    assert_eq!(first.artifacts, committed.artifacts);
+    assert!(first.operations.contains_key("unprimed-first"));
+    owned_recovery_fixture::assert_member(&first, "unprimed-first-job", &original_member_key, true);
+
+    assert_eq!(ProductStore::open(&cold_path).unwrap().load().unwrap(), first);
+    let first_pointer = std::fs::read(&pointer).unwrap();
+    let handle = ProductStore::open(&cold_path).unwrap();
+    assert!(handle.apply(first.revision, "unprimed-first", &input("duplicate"),
+        RuntimeLimits::default()).is_err());
+    assert_eq!(std::fs::read(&pointer).unwrap(), first_pointer);
+    assert_eq!(ProductStore::open(&cold_path).unwrap().load().unwrap(), first);
+    let second = handle.apply(first.revision, "unprimed-next",
+        &input("unprimed-next-job"), RuntimeLimits::default()).unwrap();
+    drop(handle);
+    assert_ne!(std::fs::read(&pointer).unwrap(), first_pointer);
+    assert_eq!(&second.data.events[..first.data.events.len()], first.data.events.as_slice());
+    assert!(second.data.events.len() > first.data.events.len());
+    assert_eq!(second.scope, first.scope);
+    assert_eq!(second.adoptions, first.adoptions);
+    owned_recovery_fixture::assert_member(&second, "unprimed-next-job", &original_member_key, true);
+    assert_eq!(ProductStore::open(&cold_path).unwrap().load().unwrap(), second);
     assert_eq!(store.load().unwrap(), committed);
 }
+
+#[path = "fixtures/owned_legacy_b5283c4/cold_read.rs"]
+mod legacy_b5283c4;
+
+include!("fixtures/owned_legacy_b5283c4/inherited_epoch.rs");

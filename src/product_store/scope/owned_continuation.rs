@@ -1359,43 +1359,46 @@ fn continuation(
     controlled: &Dependencies,
     meter: &mut ProofMeter,
 ) -> AdmissionResult<VerifiedSourceContinuation> {
-    let remaining_before = meter.remaining_for_admission();
-    let (memo_key, memo_key_len) = crate::product_contract::canonical_digest_with_len(
-        IdentityDomain::Data,
-        &(
-            "verified-source-continuation/1",
-            revision(old)?,
-            revision(new)?,
-            old_sources,
-            new_sources,
-            side,
-            seed,
-            controlled,
-        ),
-    )?;
-    let memo_key_payment = u64::try_from(memo_key_len)
-        .map_err(|_| refuse("budget", "canonical memo key byte count overflow"))?;
-    meter.charge(memo_key_payment)?;
-    if let Some((proof, replay_cost)) = meter.cached_source_continuation(&memo_key) {
-        // The canonical memo key bytes were charged above. Pay the cached
-        // comparison floor, proof packet, and fixed handoff from the remaining
-        // replay debit, bounded by the original full verification debit.
-        let proof_packet =
-            canonical_bytes(&(&proof.identity, &proof.protected, &proof.influenced))?;
-        let cached_payment = CONTINUATION_CANONICAL_PAYMENT
-            .saturating_add(proof_packet.len() as u64)
-            .saturating_add(CONTINUATION_CACHE_HANDOFF_PAYMENT);
-        if !meter.authenticated_reconstruction_cache() {
-            meter.charge(replay_cost.saturating_sub(memo_key_payment))?;
-        } else {
+    // Ordinary comparisons never use discounted replay. Keep their original
+    // verification and refusal order without constructing a cache key.
+    let memo = if meter.authenticated_reconstruction_cache() {
+        let remaining_before = meter.remaining_for_admission();
+        let (memo_key, memo_key_len) = crate::product_contract::canonical_digest_with_len(
+            IdentityDomain::Data,
+            &(
+                "verified-source-continuation/1",
+                revision(old)?,
+                revision(new)?,
+                old_sources,
+                new_sources,
+                side,
+                seed,
+                controlled,
+            ),
+        )?;
+        let memo_key_payment = u64::try_from(memo_key_len)
+            .map_err(|_| refuse("budget", "canonical memo key byte count overflow"))?;
+        meter.charge(memo_key_payment)?;
+        if let Some((proof, replay_cost)) = meter.cached_source_continuation(&memo_key) {
+            // The canonical memo key bytes were charged above. Pay the cached
+            // comparison floor, proof packet, and fixed handoff from the remaining
+            // replay debit, bounded by the original full verification debit.
+            let proof_packet =
+                canonical_bytes(&(&proof.identity, &proof.protected, &proof.influenced))?;
+            let cached_payment = CONTINUATION_CANONICAL_PAYMENT
+                .saturating_add(proof_packet.len() as u64)
+                .saturating_add(CONTINUATION_CACHE_HANDOFF_PAYMENT);
             meter.charge(
                 replay_cost
                     .saturating_sub(memo_key_payment)
                     .min(cached_payment),
             )?;
+            return Ok(proof);
         }
-        return Ok(proof);
-    }
+        Some((memo_key, remaining_before))
+    } else {
+        None
+    };
     same_shell(&old.program, &new.program, side, &old_sources.root_entity)?;
     let old_ids: BTreeSet<_> = old_sources.edits.iter().map(|e| &e.id).collect();
     let new_ids: BTreeSet<_> = new_sources.edits.iter().map(|e| &e.id).collect();
@@ -1546,8 +1549,10 @@ fn continuation(
         protected: closed,
         influenced,
     };
-    let replay_cost = remaining_before - meter.remaining_for_admission();
-    meter.remember_source_continuation(memo_key, verified.clone(), replay_cost);
+    if let Some((memo_key, remaining_before)) = memo {
+        let replay_cost = remaining_before - meter.remaining_for_admission();
+        meter.remember_source_continuation(memo_key, verified.clone(), replay_cost);
+    }
     Ok(verified)
 }
 

@@ -25,6 +25,16 @@ use crate::product_store::scope::{
 };
 use crate::product_store::{PreparedAdoption, ProductStore, ProjectSnapshot, StoreError};
 pub use archive::IntentArchive;
+
+#[cfg(test)]
+thread_local! {
+    static LOCKED_RETAINED_MATCHES: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+#[cfg(test)]
+pub(crate) fn locked_retained_matches_for_test() -> (usize, usize) {
+    LOCKED_RETAINED_MATCHES.with(std::cell::Cell::get)
+}
+
 pub(crate) use bundle::upgrade_bundle_binding;
 pub(crate) use bundle::validate_bundle_with_archive;
 pub use bundle::{validate_bundle, IntentionBundle};
@@ -387,7 +397,17 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             Some(context),
         )
     }
-    fn refresh_scope_context(&self, context: &mut ScopedExecutionContext) -> Result<bool> {
+    fn refresh_scope_context(
+        &self, context: &mut ScopedExecutionContext,
+        locked: Option<&crate::product_store::LockedCurrent<'_>>,
+    ) -> Result<bool> {
+        if let Some(locked) = locked {
+            match self.archive.matches_locked_current(locked, context.current_snapshot()) {
+                Ok(true) => return Ok(false),
+                Ok(false) => { *context = self.scope_context()?; return Ok(true); }
+                Err(error) => { self.clear_admission_cache(); return Err(error); }
+            }
+        }
         let current = match self.archive.snapshot() {
             Ok(current) => current,
             Err(error) => {
@@ -439,6 +459,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         scene_index: usize,
         decision_scenes: &'a [AcceptedScene],
         retained_archive: &mut Option<archive::RetainedArchive<'a>>,
+        locked: Option<&crate::product_store::LockedCurrent<'_>>,
     ) -> Result<(RunEvidence, Vec<ScopeContext>, ScenarioSpec)> {
         let current = context.current_snapshot().clone();
         let token = if current.decisions.decisions.contains(decision) {
@@ -459,8 +480,17 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         } else {
             self.archive.retained_scene(&current, decision, scene)?
         };
-        if self.archive.snapshot()? != current {
+        #[cfg(test)]
+        let exact_matches = ProductStore::locked_current_matches_for_test();
+        if !self.archive.matches_current(&current, locked)? {
             return Err(invalid("retained scene snapshot changed"));
+        }
+        #[cfg(test)]
+        if ProductStore::locked_current_matches_for_test() > exact_matches {
+            LOCKED_RETAINED_MATCHES.with(|count| {
+                let (before, after) = count.get();
+                count.set((before + 1, after));
+            });
         }
         let cancelled = self
             .runtime
@@ -476,8 +506,17 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             id,
             Some(admission.as_ref()),
         )?;
-        if self.archive.snapshot()? != current {
+        #[cfg(test)]
+        let exact_matches = ProductStore::locked_current_matches_for_test();
+        if !self.archive.matches_current(&current, locked)? {
             return Err(invalid("saved work changed during retained scene replay"));
+        }
+        #[cfg(test)]
+        if ProductStore::locked_current_matches_for_test() > exact_matches {
+            LOCKED_RETAINED_MATCHES.with(|count| {
+                let (before, after) = count.get();
+                count.set((before, after + 1));
+            });
         }
         Ok((run, contexts, actual))
     }
@@ -928,12 +967,42 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         target: &CapturedProgram,
         mappings: &[ImplementationMapping],
     ) -> Result<CheckReport> {
+        self.check_bound_at_current(graph, target, mappings, None)
+    }
+
+    fn check_bound_at_current(
+        &self, graph: &DecisionGraph, target: &CapturedProgram,
+        mappings: &[ImplementationMapping],
+        locked: Option<&crate::product_store::LockedCurrent<'_>>,
+    ) -> Result<CheckReport> {
         let mut scoped = self.scope_context()?;
         scoped.admit_target(target)?;
         graph.validate()?;
         target.validate()?;
         self.runtime.validate(target)?;
-        let sources = self.accepted_sources(graph)?;
+        // Reuse each immutable witness bundle across mapping checks and the
+        // active-decision replay below.
+        let mut scenes_by_witness = BTreeMap::new();
+        let mut sources = vec![];
+        for decision in &graph.decisions {
+            if !scenes_by_witness.contains_key(&decision.witness) {
+                scenes_by_witness.insert(
+                    decision.witness.clone(),
+                    self.archive.load(&decision.witness)?,
+                );
+            }
+            let scenes = scenes_by_witness
+                .get(&decision.witness)
+                .expect("witness scenes were just loaded");
+            validate_scene_bindings(decision, scenes)?;
+            for scene in scenes {
+                if !sources.iter().any(|p: &CapturedProgram| {
+                    p.artifact.program_digest == scene.program.artifact.program_digest
+                }) {
+                    sources.push(scene.program.clone());
+                }
+            }
+        }
         let mut seen = BTreeSet::new();
         for bound in mappings {
             if !seen.insert(&bound.source_program) {
@@ -960,11 +1029,14 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                 }
                 let mut original = None;
                 for d in &graph.decisions {
-                    for scene in self.archive.load(&d.witness)? {
+                    let scenes = scenes_by_witness
+                        .get(&d.witness)
+                        .expect("decision witness scenes were preloaded");
+                    for scene in scenes {
                         if scene.program.artifact.program_digest == bound.source_program
                             && scene.scenario.identity()? == replacement.original
                         {
-                            original = Some(scene.scenario);
+                            original = Some(scene.scenario.clone());
                         }
                     }
                 }
@@ -979,7 +1051,9 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             .iter()
             .filter(|d| d.status == DecisionStatus::Active)
         {
-            let scenes = self.archive.load(&decision.witness)?;
+            let scenes = scenes_by_witness
+                .get(&decision.witness)
+                .expect("active decision witness scenes were preloaded");
             if scenes
                 .iter()
                 .map(|s| s.scenario.identity())
@@ -1010,6 +1084,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                     &mut scoped,
                     &scenes,
                     &mut retained_archive,
+                    locked,
                 )?;
                 if coverage.refresh_admission {
                     scoped = self.scope_context()?;
@@ -1055,6 +1130,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         scoped: &mut ScopedExecutionContext,
         decision_scenes: &'a [AcceptedScene],
         retained_archive: &mut Option<archive::RetainedArchive<'a>>,
+        locked: Option<&crate::product_store::LockedCurrent<'_>>,
     ) -> Result<SceneCoverage> {
         let relevant: Vec<_> = bound
             .map(|m| m.mappings.as_slice())
@@ -1064,7 +1140,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             .cloned()
             .collect();
         let mapping = Mapping::new(&scene.program.program, &target.program, &relevant)?;
-        if self.refresh_scope_context(scoped)? {
+        if self.refresh_scope_context(scoped, locked)? {
             *retained_archive = None;
         }
         let (prior, contexts) = self.execute_scene_in_context(
@@ -1078,7 +1154,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             ),
             scoped,
         )?;
-        if self.refresh_scope_context(scoped)? {
+        if self.refresh_scope_context(scoped, locked)? {
             *retained_archive = None;
         }
         let applicability = scoped.applicability(
@@ -1122,7 +1198,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             })
             .map(|c| c.operation.clone())
             .collect();
-        if self.refresh_scope_context(scoped)? {
+        if self.refresh_scope_context(scoped, locked)? {
             *retained_archive = None;
         }
         let boundary = scoped.owned_boundary_coverage(
@@ -1172,7 +1248,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                 .iter()
                 .find(|s| s.original == scene.scenario.identity().expect("validated scene"))
         });
-        if self.refresh_scope_context(scoped)? {
+        if self.refresh_scope_context(scoped, locked)? {
             *retained_archive = None;
         }
         let mapped = match if scoped.uses_owned_replay_recipe(target) {
@@ -1206,7 +1282,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             "check-{}",
             &canonical_digest(IdentityDomain::Decision, &(&decision.id, index))?.as_str()[..32]
         );
-        if self.refresh_scope_context(scoped)? {
+        if self.refresh_scope_context(scoped, locked)? {
             *retained_archive = None;
         }
         let use_owned_recipe = scoped.uses_owned_replay_recipe(target) && scene.program != *target;
@@ -1222,6 +1298,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                     index,
                     decision_scenes,
                     retained_archive,
+                    locked,
                 )
             } else {
                 coverage.refresh_admission = true;

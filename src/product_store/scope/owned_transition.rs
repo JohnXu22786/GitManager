@@ -276,7 +276,6 @@ impl SurfaceRecordCall<'_, '_> {
             || !matches!(check.registry, Some(registry) if std::ptr::eq(registry, recorder.registry)) {
             return Err(refuse("owned policy frames", "recording check changed"));
         }
-        if recorder.completed.is_some() { return check.surface(source); }
         check.meter.charge(5)?;
         let execution = check.execution;
         let layer_id = execution.continuation.original_layer();
@@ -296,7 +295,12 @@ impl SurfaceRecordCall<'_, '_> {
         };
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::SurfaceFrames);
+        if recorder.completed.is_some() {
+            registry.validate_policy_frames(execution.current(), &surface, check.meter)?;
+            return Ok(surface);
+        }
         check.meter.charge(POLICY_FRAME_SCOPE_PAYMENT)?;
+        check.meter.begin_policy_frames();
         {
             let scope = PolicyFrameScope { snapshot: execution.current(), meter: check.meter };
             owned_persist::policy_frames_body!(registry, scope.snapshot, surface, scope.meter,
@@ -726,8 +730,9 @@ impl ProductStore {
             &ProjectSnapshot,
             &mut OwnedPolicyCheck<'gate>,
             Option<&LockedArchivePolicy<'gate>>,
-            Option<&ValidatedOwnedRegistry>,
+            &mut dyn FnMut(&mut OwnedPolicyCheck<'gate>) -> Result<ValidatedOwnedRegistry>,
             &mut Option<ValidatedOwnedSnapshot>,
+            Option<&crate::product_store::LockedCurrent<'_>>,
         ) -> Result<()>,
         V: Fn(&ProjectSnapshot) -> Result<()>,
     {
@@ -735,7 +740,7 @@ impl ProductStore {
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::LockedLoad);
         let _lock = self.root.lock()?;
-        let current = self.load()?;
+        let (current, current_proof) = self.load_locked_current(&_lock)?;
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::Request);
         let request = prepared.request(&adoption.plan, decisions)?;
@@ -773,9 +778,9 @@ impl ProductStore {
         let current_registry = prepared.registry.as_ref().ok_or_else(|| {
             refuse("owned transition", "authenticated preparation registry is missing")
         })?;
-        let execution = owned_persist::transition_from_registry(
+        meter.charge(owned_persist::TRANSITION_RECONSTRUCT_PAYMENT)?;
+        let (regenerated_registry, execution) = owned_persist::reconstruct_and_transition(
             &current,
-            current_registry,
             proof.before(),
             proof.after(),
             &proof.request().inventory.sources,
@@ -787,7 +792,8 @@ impl ProductStore {
         let mut fresh = finish(
             execution, prepared.budget, prepared.cancelled.clone(), &mut meter,
         )?;
-        fresh.registry = Some(Arc::clone(current_registry));
+        regenerated_registry.check_snapshot(&current)?;
+        fresh.registry = Some(Arc::new(regenerated_registry));
         if &fresh != prepared {
             return Err(refuse(
                 "owned transition",
@@ -852,29 +858,46 @@ impl ProductStore {
         // Prepay both Some and None transports, errors and callback cleanup.
         meter.charge(LOCKED_ARCHIVE_TRANSPORT_PAYMENT)?;
         {
-            let candidate_registry = super::verify_appended_transition_with_archive(
-                &current,
-                &next,
-                current_registry.as_ref(),
-                fresh.execution.clone(),
-                &fresh.compatibility,
-                &mut meter,
-            )?;
+            // Pay for candidate verification only after dispatch, on the same
+            // live meter. A successful callback must always complete this gate.
+            let mut checked: Option<ValidatedOwnedRegistry> = None;
+            let mut verify_candidate = |gate: &mut OwnedPolicyCheck<'_>| {
+                if let Some(registry) = &checked {
+                    return Ok(registry.clone());
+                }
+                let registry = super::verify_appended_transition_with_archive(
+                    &current, &next, current_registry.as_ref(), fresh.execution.clone(),
+                    &fresh.compatibility, gate.meter,
+                )?;
+                checked = Some(registry.clone());
+                Ok(registry)
+            };
             let archive_policy = if fresh.is_withdrawal() {
                 Some(LockedArchivePolicy {
-                    registry: current_registry.as_ref(),
+                    registry: fresh.registry.as_deref().ok_or_else(|| {
+                        refuse("owned transition", "fresh regenerated registry is missing")
+                    })?,
                     execution: &fresh.execution,
                 })
             } else {
                 None
             };
-            let registry = fresh.is_withdrawal().then_some(current_registry.as_ref());
+            let registry = if fresh.is_withdrawal() {
+                Some(fresh.registry.as_deref().ok_or_else(|| {
+                    refuse("owned transition", "fresh regenerated registry is missing")
+                })?)
+            } else {
+                None
+            };
             let mut check = OwnedPolicyCheck {
                 execution: &fresh.execution,
                 registry,
                 meter: &mut meter,
             };
-            verify(
+            let locked_current = if fresh.is_withdrawal() { None } else {
+                self.locked_current(&_lock, &current, current_proof)
+            };
+            super::with_bundle_candidate(&next, || verify(
                 &current,
                 &fresh,
                 decisions,
@@ -882,9 +905,11 @@ impl ProductStore {
                 &next,
                 &mut check,
                 archive_policy.as_ref(),
-                Some(&candidate_registry),
+                &mut verify_candidate,
                 validated_candidate,
-            )?;
+                locked_current.as_ref(),
+            ))?;
+            verify_candidate(&mut check)?;
         }
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::NextValidate);

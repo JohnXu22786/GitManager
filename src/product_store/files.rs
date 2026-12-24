@@ -262,6 +262,25 @@ impl Directory {
     pub fn read(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
         self.read_file(name, limit, false)
     }
+    pub(super) fn read_snapshot<E: From<io::Error>>(
+        &self, name: &str, limit: usize,
+        reserve: impl FnOnce(&mut Vec<u8>, usize) -> std::result::Result<(), E>,
+    ) -> std::result::Result<Vec<u8>, E> {
+        let mut file = self.open_file(OsStr::new(name), false, false)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > limit as u64 {
+            return Err(unsafe_path().into());
+        }
+        let size = meta.len() as usize;
+        let mut bytes = Vec::new();
+        reserve(&mut bytes, size)?;
+        bytes.resize(size, 0);
+        file.read_exact(&mut bytes)?;
+        if file.read(&mut [0])? != 0 {
+            return Err(unsafe_path().into());
+        }
+        Ok(bytes)
+    }
     pub fn read_and_sync(&self, name: &str, limit: usize) -> io::Result<Vec<u8>> {
         self.read_file(name, limit, true)
     }

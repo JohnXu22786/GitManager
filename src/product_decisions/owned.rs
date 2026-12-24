@@ -280,7 +280,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                 &owned.mode,
                 &change.prepared,
                 &change.decisions,
-                |current, target, next, plan, _candidate| {
+                |current, target, next, plan, candidate| {
                     if canonical_digest(IdentityDomain::Data, current)? != change.expected_snapshot
                         || self.runtime.capabilities() != change.runtime
                         || self.limits != change.limits
@@ -309,11 +309,9 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                                 "owned save lacks a bound Ready intention report".into(),
                             ));
                         }
-                        // The returned bundle was never published here. Exact package
-                        // integrity is checked above, the immutable Ready report covers
-                        // intention replay, and `next.validate()` reconstructs the durable
-                        // OwnedV2 lineage before save. Exporting it here would repeat the
-                        // full semantic replay once more without producing an artifact.
+                        // Validate aggregate size, reachability and committed scene
+                        // linkage before publishing the locked candidate.
+                        IntentArchive::new(store.clone()).export_for(candidate)?;
                         Ok(())
                     };
                     verify().map_err(|e| StoreError::Invalid(e.to_string()))
@@ -324,6 +322,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                         .map(|_| ())
                         .map_err(|e| StoreError::Invalid(e.to_string()))
                 },
+                self.runtime.cancellation_token(),
                 #[cfg(test)]
                 fault,
             )?)

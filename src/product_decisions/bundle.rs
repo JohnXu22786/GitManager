@@ -336,7 +336,7 @@ pub(crate) fn validate_bundle_with_archive(
 }
 fn validate_bundle_full_history(snapshot: &ProjectSnapshot, bundle: &IntentionBundle) -> Result<()> {
     validate_bundle_body!(snapshot, bundle, accepted, accepted_ranges, _validated_archive, {
-        snapshot.validate_with_archive()?
+        crate::product_store::scope::validate_bundle_candidate(snapshot)?
     }, [
         retained_bundle_body!(snapshot,
             crate::product_store::scope::check_retained_transition_policies,
@@ -417,8 +417,11 @@ fn validate_bundle_locked_full(
     snapshot: &ProjectSnapshot, bundle: &IntentionBundle, capsule: &LockedArchivePolicy<'_>,
 ) -> Result<()> {
     validate_bundle_body!(snapshot, bundle, accepted, accepted_ranges, _validated_archive, {
-        snapshot.validate()?;
-        None::<crate::product_store::scope::ValidatedOwnedArchive<'_>>
+        // This is the exact candidate validated just above the bundle checks.
+        // Keep its registry for decoding scenes, exactly as ordinary validation
+        // does; throwing it away needlessly replays the full history on the
+        // first scene while the real locked writer's deadline keeps running.
+        crate::product_store::scope::validate_bundle_candidate(snapshot)?
     }, [
         retained_bundle_body!(snapshot, crate::product_store::scope::check_retained_transition_policies_locked, [capsule,], accepted, accepted_ranges);
     ], [Ok(())])
@@ -514,7 +517,7 @@ macro_rules! export_bundle_body {
 impl<'gate, R: RuntimeAdapter> owned_transition::RecordContinuationCapture<'_, 'gate, R> {
     pub(super) fn verify(self, check: &mut crate::product_store::scope::OwnedPolicyCheck<'gate>, recorder: &mut PolicyFrameRecorder<'gate>) -> Result<()> {
         let Self { engine, store, current, fresh, next, plan, candidate, candidate_registry, validated_candidate, change, capsule } = self;
-        owned_transition::locked_verification_body!(engine, store, current, fresh, next, plan, candidate, change, check, ids, [
+        owned_transition::locked_verification_body!(engine, store, current, fresh, next, plan, candidate, change, check, ids, None, [
             let ids = owned_policy::check_withdrawal_recorded(&engine.archive, check, recorder).map_err(owned_transition::into_store_error)?;
         ], [
             check.charge(LOCKED_ARCHIVE_EXPORT_PAYMENT)?;

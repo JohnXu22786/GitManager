@@ -107,9 +107,57 @@ impl ValidatedOwnedRegistry {
     }
 }
 
+// A locked writer can check multiple independent bundles against one immutable
+// candidate. Retain only a successful full validation for this callback.
+thread_local! {
+    static BUNDLE_CHECK: std::cell::RefCell<Option<(usize, Option<ValidatedOwnedSnapshot>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn with_bundle_candidate<T>(snapshot: &ProjectSnapshot, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(usize, Option<ValidatedOwnedSnapshot>)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BUNDLE_CHECK.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(BUNDLE_CHECK.with(|slot|
+        slot.replace(Some((snapshot as *const _ as usize, None)))));
+    run()
+}
+
+pub(crate) fn validate_bundle_candidate(snapshot: &ProjectSnapshot) -> Result<Option<ValidatedOwnedArchive<'_>>> {
+    let address = snapshot as *const _ as usize;
+    let hit = BUNDLE_CHECK.with(|slot| match &*slot.borrow() {
+        Some((id, Some(saved))) if *id == address && saved.belongs_to(snapshot) => {
+            Some(saved.registry().clone())
+        }
+        _ => None,
+    });
+    if let Some(registry) = hit {
+        return Ok(Some(validated_archive(snapshot, registry)));
+    }
+    let archive = snapshot.validate_with_archive()?;
+    BUNDLE_CHECK.with(|slot| {
+        if let Some((id, saved)) = &mut *slot.borrow_mut() {
+            if *id == address {
+                *saved = archive.as_ref().map(ValidatedOwnedArchive::retain_snapshot);
+            }
+        }
+    });
+    Ok(archive)
+}
+
 pub(crate) fn verify_snapshot_with_archive(
     snapshot: &ProjectSnapshot,
 ) -> Result<Option<ValidatedOwnedArchive<'_>>> {
+    verify_snapshot_with_allocations(snapshot, &mut crate::product_alloc::AllocationContext::new())
+}
+
+pub(super) fn verify_snapshot_with_allocations<'a>(
+    snapshot: &'a ProjectSnapshot,
+    allocations: &mut crate::product_alloc::AllocationContext,
+) -> Result<Option<ValidatedOwnedArchive<'a>>> {
     match snapshot.current_scope()? {
         family::CurrentScope::ScalarV1(_) => {
             verify::validate(snapshot)?;
@@ -120,9 +168,14 @@ pub(crate) fn verify_snapshot_with_archive(
                 ProofBudget::default(),
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             )?;
-            let registry = ValidatedOwnedRegistry(Arc::new(
-                owned_persist::reconstruct_persisted_history(snapshot, &mut meter)?,
-            ));
+            crate::product_alloc::try_reserve(
+                &mut meter.epoch_buffer, snapshot.owned_scope()?.adoptions.len(),
+                allocations, crate::product_alloc::AllocationSite::Vector,
+            )?;
+            std::mem::swap(&mut meter.history_allocations, allocations);
+            let reconstructed = owned_persist::reconstruct_persisted_history(snapshot, &mut meter);
+            std::mem::swap(&mut meter.history_allocations, allocations);
+            let registry = ValidatedOwnedRegistry(Arc::new(reconstructed?));
             Ok(Some(ValidatedOwnedArchive { snapshot, registry }))
         }
     }
@@ -208,6 +261,8 @@ pub use owned_choice::PreparedOwnedScopedChangeV2;
 pub(crate) use owned_choice::{prepare_owned, OwnedChoiceMode};
 mod owned_coverage;
 mod owned_replay;
+#[cfg(test)]
+pub(crate) use owned_replay::{assert_checked_retained_target_parity_for_test, checked_retained_replay_counts};
 pub(crate) use owned_coverage::{OwnedBoundaryCoverage, ScopeApplicability};
 mod revision_history;
 #[cfg(test)]

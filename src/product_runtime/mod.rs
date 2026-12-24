@@ -544,7 +544,8 @@ impl LocalRuntime {
             .saturating_add(report.retained_events.len())
             .saturating_add(report.retained_fields.len());
         let issue_bytes = report.issues.iter().map(String::len).sum::<usize>();
-        if item_count <= MAX_CACHED_COMPATIBILITY_ITEMS
+        if report.state == CompatibilityState::Compatible
+            && item_count <= MAX_CACHED_COMPATIBILITY_ITEMS
             && issue_bytes <= MAX_CACHED_COMPATIBILITY_ISSUE_BYTES
         {
             if let Ok(mut entries) = cache.lock() {
@@ -584,8 +585,11 @@ impl LocalRuntime {
         if compatibility != CompatibilityState::Compatible {
             return Err(AdapterError::Unsupported(format!("decoded data is not compatible with the current app: {compatibility:?}")));
         }
+        self.validate_decoded_initial_runtime_after_report(
+            program, data, session, clock_day, limits.clone(), compatibility, &[], allocations,
+        )?;
         let mut initial = Meter::with_allocations(
-            limits.clone(), limits.fuel, self.cancelled.clone(),
+            limits.clone(), 10_000_000, self.cancelled.clone(),
             std::mem::replace(allocations, product_alloc::AllocationContext::new()),
         );
         let constraints = execute::constraints_decoded(program, &merged, session, clock_day, &mut initial);
@@ -1337,16 +1341,20 @@ impl LocalRuntime {
 
         let app = AppRef::from(program.app());
         let mut state = CompatibilityState::Compatible;
+        let mut missing_required = false;
         for stored in current.schema() {
             if let Some(target) = app.entities().iter().find(|entity| entity.id == stored.id) {
                 for field in &stored.fields {
                     if !target.fields.iter().any(|candidate| candidate.id == field.id)
                         && !matches!(field.value_type, Type::Optional { .. })
-                    { state = CompatibilityState::Incompatible; }
+                    { missing_required = true; }
                 }
             } else if DataSnapshotView::from(current).records().any(|record| record.entity() == stored.id) {
                 state = CompatibilityState::RetainedButUnavailable;
             }
+        }
+        if missing_required && state == CompatibilityState::Compatible {
+            state = CompatibilityState::Incompatible;
         }
         let merged = match current.merge_app_with(program.app(), allocations) {
             Ok(merged) => merged,

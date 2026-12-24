@@ -975,7 +975,10 @@ impl Rules<'_> {
         for (i, step) in steps.iter().enumerate() {
             self.meter.charge(1)?;
             let mut path = path.to_vec();
-            path.push(i);
+            // A retained action is walked from its suffix, but edit spans
+            // and certificates use positions in the complete source.
+            let offset = if path.is_empty() { action.steps.len() - steps.len() } else { 0 };
+            path.push(offset + i);
             let at = format!("{} {path:?}", action.id);
             let endpoint = self.variant(&action.id, &path).cloned();
             let variant = endpoint.is_some();
@@ -1313,7 +1316,9 @@ impl Rules<'_> {
                     )?;
                 }
                 Statement::SetState { state, value } => {
-                    if variant
+                    let appended_empty_reset = offset > 0
+                        && matches!(literal(value), Some(DataValue::Text { value }) if value.is_empty());
+                    if (variant && !appended_empty_reset)
                         || !control.policy.is_empty()
                         || path.len() != 1
                         || i + 1 != steps.len()

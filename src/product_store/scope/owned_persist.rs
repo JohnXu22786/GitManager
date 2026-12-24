@@ -566,7 +566,7 @@ macro_rules! policy_frames_body {
                     .recipes
                     .get(&next.output)
                     .ok_or_else(|| crate::product_store::scope::owned_persist::err("policy successor recipe missing"))?;
-                (next_recipe.seed(), next_recipe.basis().clock_day)
+                (&next_recipe.basis().data, next_recipe.basis().clock_day)
             } else {
                 (&$snapshot.data, $snapshot.clock_day)
             };
@@ -1264,13 +1264,28 @@ fn graph_history(snapshot: &ProjectSnapshot) -> Result<GraphHistory> {
     }
     Ok(result)
 }
-fn retained_state(state: &OwnedScopeStateV2, revision: u64) -> OwnedScopeStateV2 {
-    let adoptions: Vec<_> = state
-        .adoptions
-        .iter()
-        .filter(|a| a.revision <= revision)
-        .cloned()
-        .collect();
+// Keep the original filter order and construct the real historical vectors.
+// A miss copies nothing; growth is geometric so a long prefix is not rebuilt
+// with a per-element exact reallocation. The source slice bounds every reserve.
+fn retained_rows<T: Clone>(
+    rows: &[T], meter: &mut ProofMeter, keep: impl Fn(&T) -> bool,
+) -> Result<Vec<T>> {
+    let mut result = Vec::new();
+    for row in rows {
+        if !keep(row) { continue; }
+        if result.len() == result.capacity() {
+            meter.charge(0)?;
+            let by = result.capacity().max(4).min(rows.len() - result.len());
+            crate::product_alloc::try_reserve(&mut result, by,
+                &mut meter.history_allocations, crate::product_alloc::AllocationSite::Vector)?;
+        }
+        result.push(row.clone());
+    }
+    Ok(result)
+}
+fn retained_state(state: &OwnedScopeStateV2, revision: u64,
+    meter: &mut ProofMeter) -> Result<OwnedScopeStateV2> {
+    let adoptions = retained_rows(&state.adoptions, meter, |a| a.revision <= revision)?;
     let compositions: BTreeMap<_, _> = state
         .compositions
         .iter()
@@ -1283,14 +1298,9 @@ fn retained_state(state: &OwnedScopeStateV2, revision: u64) -> OwnedScopeStateV2
         .filter(|(id, _)| compositions.values().any(|m| m.layers.contains(id)))
         .map(|(id, v)| (id.clone(), v.clone()))
         .collect();
-    OwnedScopeStateV2 {
+    Ok(OwnedScopeStateV2 {
         version: OWNED_SCOPE_VERSION,
-        initializations: state
-            .initializations
-            .iter()
-            .filter(|i| layers.contains_key(&i.layer))
-            .cloned()
-            .collect(),
+        initializations: retained_rows(&state.initializations, meter, |i| layers.contains_key(&i.layer))?,
         layers,
         compositions,
         adoptions,
@@ -1306,7 +1316,7 @@ fn retained_state(state: &OwnedScopeStateV2, revision: u64) -> OwnedScopeStateV2
             .filter(|(_, p)| p.revision <= revision)
             .map(|(id, p)| (id.clone(), p.clone()))
             .collect(),
-    }
+    })
 }
 #[derive(Clone, Copy)]
 enum BasisPurpose {
@@ -1319,6 +1329,7 @@ fn historical_basis(
     graphs: &GraphHistory,
     purpose: BasisPurpose,
     meter: &mut ProofMeter,
+    mismatch_probe: Option<&mut dyn FnMut(&ProjectSnapshot, &mut ProofMeter) -> Result<()>>,
 ) -> Result<ProjectSnapshot> {
     let frozen = &basis.frozen;
     if basis.container_format != super::super::FORMAT
@@ -1360,17 +1371,21 @@ fn historical_basis(
         return Err(err("historical source order is not a retained prefix"));
     }
     let mut seen = BTreeSet::new();
-    let programs = basis
-        .sources
-        .iter()
-        .map(|id| {
-            if !seen.insert(id) {
-                return Err(err("duplicate basis source"));
-            }
-            Ok(program(snapshot, id)?.clone())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let history = retained_state(snapshot.owned_scope()?, frozen.revision);
+    let mut programs = Vec::new();
+    for id in &basis.sources {
+        if !seen.insert(id) {
+            return Err(err("duplicate basis source"));
+        }
+        let source = program(snapshot, id)?;
+        // Only reserve after reaching the first valid source, where Vec's
+        // previous collect began storing the real historical programs.
+        if programs.is_empty() {
+            crate::product_alloc::try_reserve(&mut programs, basis.sources.len(),
+                &mut meter.history_allocations, crate::product_alloc::AllocationSite::Vector)?;
+        }
+        programs.push(source.clone());
+    }
+    let history = retained_state(snapshot.owned_scope()?, frozen.revision, meter)?;
     let scope = match basis.family {
         OwnedBasisFamilyV2::ScalarEmpty => {
             if history != OwnedScopeStateV2::default() {
@@ -1411,6 +1426,13 @@ fn historical_basis(
         scope,
     };
     if canonical_digest(IdentityDomain::Data, &result)? != frozen.snapshot {
+        // Public persisted intake rejects the unauthenticated snapshot first.
+        // Internal reconstruction can diagnose interval ownership more precisely.
+        if !meter.authenticated_reconstruction_cache() {
+            if let Some(probe) = mismatch_probe {
+                probe(&result, meter)?;
+            }
+        }
         return Err(err("complete historical snapshot does not reconstruct"));
     }
     result.validate_container()?;
@@ -1582,7 +1604,7 @@ fn reconstruct_recipe(
     } else {
         BasisPurpose::FirstEntry
     };
-    let basis = historical_basis(snapshot, &layer.basis, graphs, basis_purpose, meter)?;
+    let basis = historical_basis(snapshot, &layer.basis, graphs, basis_purpose, meter, None)?;
     let (mut expected_layers, mut expected_active, expected_previous) = match &basis.scope {
         ScopeEnvelope::ScalarV1(_) => (Vec::new(), BTreeSet::new(), None),
         ScopeEnvelope::OwnedV2(state) if state.layers.is_empty() => {
@@ -1637,6 +1659,11 @@ fn reconstruct_recipe(
         ));
     }
     let (target, metadata) = owned_lowering::compile_owned(&proof, &id, meter)?;
+    let (target, metadata) = if manifest.previous.is_none() && revision(&target)? != manifest.output {
+        owned_lowering::compile_original_v2(&proof, &id, meter)?
+    } else {
+        (target, metadata)
+    };
     if revision(&target)? != manifest.output || program(snapshot, &manifest.output)? != &target {
         return Err(err("owned compiled source/provenance does not regenerate"));
     }
@@ -2052,6 +2079,7 @@ pub(super) fn append_verified_transition(
         || ordinary.revision != candidate.revision
         || ordinary.plan.id != manifest.operation
         || operation.operation != manifest.operation
+        || operation.trace_digest.is_some()
         || operation.request != request
         || operation.revision != candidate.revision
         || owned_adoption.version != OWNED_SCOPE_VERSION
@@ -2101,6 +2129,12 @@ pub(super) fn validate_appended_applied_transition(
     }
     registry.check_snapshot(before)?;
     snapshot.validate_container()?;
+
+    // Pending rehearsal can move to OwnedV2 before an owned producer exists.
+    // Its runtime suffix still needs full reconstruction, not a recipe lookup.
+    if before.owned_scope()?.layers.is_empty() {
+        return validate_with_applied_transition(snapshot, evidence, meter);
+    }
 
     // Reuse is bound to the complete authenticated history. Charge retained
     // registry inventory and the runtime-owned frame that is being appended.
@@ -2240,7 +2274,7 @@ macro_rules! reconstruct_body {
     let mut $result = ReconstructedOwned {
         $snapshot: canonical_digest(IdentityDomain::Data, $snapshot)?,
         recipes: BTreeMap::new(),
-        epochs: vec![],
+        epochs: std::mem::take(&mut $meter.epoch_buffer),
         proofs: BTreeMap::new(),
         manifests: BTreeMap::new(),
         initializations: BTreeMap::new(),
@@ -2339,12 +2373,53 @@ $($initial_slot)*
                     "transition has initialization, decision birth or wrong request",
                 ));
             }
+            let mut mismatch_probe = |historical: &ProjectSnapshot, meter: &mut ProofMeter| {
+                let registry = &$result;
+                meter.charge($F::PREFIX_SCOPE_PAYMENT)?;
+                for (index, epoch) in registry.epochs.iter().enumerate() {
+                    meter.charge($F::PREFIX_INTERVAL_PAYMENT)?;
+                    if epoch.adoption_revision > historical.revision {
+                        return Err(err("history endpoint predates registered producer"));
+                    }
+                    let recipe = registry.recipes.get(&epoch.output)
+                        .ok_or_else(|| err("registered producer recipe missing"))?;
+                    if let Some(next) = registry.epochs.get(index + 1) {
+                        let next_recipe = registry.recipes.get(&next.output)
+                            .ok_or_else(|| err("next producer missing"))?;
+                        validate_interval_once(
+                            $snapshot,
+                            &epoch.output,
+                            recipe,
+                            epoch.adoption_revision,
+                            next_recipe.basis().revision,
+                            &next_recipe.basis().data,
+                            next_recipe.basis().clock_day,
+                            &mut validated_intervals,
+                            meter,
+                        )?;
+                    } else {
+                        validate_interval_once(
+                            $snapshot,
+                            &epoch.output,
+                            recipe,
+                            epoch.adoption_revision,
+                            historical.revision,
+                            &historical.data,
+                            historical.clock_day,
+                            &mut validated_intervals,
+                            meter,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
             let $historical = historical_basis(
                 $snapshot,
                 &$manifest.basis,
                 &$graphs,
                 BasisPurpose::Continuation,
                 $meter,
+                Some(&mut mismatch_probe),
             )?;
             $meter.charge($F::PREFIX_SCOPE_PAYMENT)?;
             {
@@ -2364,7 +2439,7 @@ $($initial_slot)*
                         let next_recipe = registry.recipes.get(&next.output)
                             .ok_or_else(|| err("next producer missing"))?;
                         let (endpoint, endpoint_day, endpoint_revision) = (
-                            next_recipe.seed(), next_recipe.basis().clock_day,
+                            &next_recipe.basis().data, next_recipe.basis().clock_day,
                             next_recipe.basis().revision,
                         );
                         validate_interval_once($snapshot, &$tail_epoch.output, $tail_recipe,
@@ -2665,7 +2740,7 @@ $($prospective_arc)*
                         // A new layer adoption has no transition-prefix
                         // pass, so authenticate its predecessor interval here.
                         let (endpoint, endpoint_day, endpoint_revision) = (
-                            next_recipe.seed(), next_recipe.basis().clock_day,
+                            &next_recipe.basis().data, next_recipe.basis().clock_day,
                             next_recipe.basis().revision,
                         );
                         validate_interval_once($snapshot, &$tail_epoch.output, $tail_recipe,
@@ -2997,7 +3072,7 @@ impl HistoricalInitialLoan<'_> {
 
 pub(super) fn validate(snapshot: &ProjectSnapshot) -> Result<()> {
     let mut meter = ProofMeter::new(ProofBudget::default(), Arc::new(AtomicBool::new(false)))?;
-    reconstruct(snapshot, &mut meter).map(|_| ())
+    reconstruct_persisted_history(snapshot, &mut meter).map(|_| ())
 }
 
 /// Return the last authenticated authoring source for ordinary continuation.
@@ -3008,7 +3083,7 @@ pub(super) fn admission_baseline(
     meter: &mut ProofMeter,
 ) -> Result<AuthenticatedAdmissionBaseline> {
     if matches!(&snapshot.scope, ScopeEnvelope::OwnedV2(state) if !state.layers.is_empty()) {
-        let registry = reconstruct(snapshot, meter)?;
+        let registry = meter.predecessor(snapshot)?;
         let active = snapshot.program()?;
         registry.resolve(active)?;
         // Reconstructing this pair proves which business source and recipe
@@ -3326,6 +3401,7 @@ pub(crate) fn owned_historical_basis_for_test(
         &graph_history(snapshot)?,
         BasisPurpose::FirstEntry,
         &mut meter,
+        None,
     )
     .map(|_| ())
 }
@@ -3505,6 +3581,9 @@ fn validate_revision_ownership(snapshot: &ProjectSnapshot) -> Result<()> {
     }
     let mut previous = 0;
     for adoption in &snapshot.adoptions {
+        if snapshot.operations.get(&adoption.plan.id).is_some_and(|receipt| receipt.trace_digest.is_some()) {
+            return Err(err("adoption operation carries a runtime trace credential"));
+        }
         if adoption.revision <= previous || adoption.revision > snapshot.revision {
             return Err(err("ordinary adoptions are not strictly chronological"));
         }
@@ -3598,7 +3677,7 @@ impl ReconstructedOwned {
                         .get(&next.output)
                         .ok_or_else(|| err("next producer missing"))?;
                     (
-                        next_recipe.seed(),
+                        &next_recipe.basis().data,
                         next_recipe.basis().clock_day,
                         next_recipe.basis().revision,
                     )
@@ -3625,6 +3704,7 @@ impl ReconstructedOwned {
         surface: &owned_continuation::VerifiedOwnedPolicySurface,
         meter: &mut ProofMeter,
     ) -> Result<()> {
+        meter.begin_policy_frames();
         policy_frames_body!(self, snapshot, surface, meter, [self.check_snapshot(snapshot)?;], [self.epochs.as_slice()], [], [
             let mut visit = |frame: &DataSnapshot, meter: &mut ProofMeter| {
                 meter.charge(canonical_bytes(frame)?.len() as u64)?;
@@ -3654,6 +3734,7 @@ impl ReconstructedOwned {
             if recorder.eligible(owned_transition::SelectedFrameCall {
                 registry: self, snapshot, recipe: source_recipe, surface, layer, meter,
             })? { return Ok(()); }
+            meter.begin_policy_frames();
         ], [
             let mut visit = |frame: &DataSnapshot, meter: &mut ProofMeter| {
                 meter.charge(canonical_bytes(frame)?.len() as u64)?;
@@ -3705,7 +3786,7 @@ impl ReconstructedOwned {
                     .get(&next.output)
                     .ok_or_else(|| err("historical successor recipe missing"))?;
                 (
-                    next_recipe.seed(),
+                    &next_recipe.basis().data,
                     next_recipe.basis().clock_day,
                     next_recipe.basis().revision,
                 )

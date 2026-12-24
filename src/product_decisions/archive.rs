@@ -134,6 +134,21 @@ impl IntentArchive {
         )?)
     }
 
+    pub(super) fn matches_locked_current(
+        &self, locked: &crate::product_store::LockedCurrent<'_>,
+        expected: &ProjectSnapshot,
+    ) -> Result<bool> {
+        Ok(locked.matches(&self.store, expected)?)
+    }
+    pub(super) fn matches_current(
+        &self, expected: &ProjectSnapshot,
+        locked: Option<&crate::product_store::LockedCurrent<'_>>,
+    ) -> Result<bool> {
+        match locked {
+            Some(locked) => self.matches_locked_current(locked, expected),
+            None => Ok(self.snapshot()? == *expected),
+        }
+    }
     pub(super) fn snapshot(&self) -> Result<ProjectSnapshot> {
         Ok(self.store.load()?)
     }

@@ -311,13 +311,90 @@ struct ValidatedSnapshot {
     identity: ValidationIdentity,
     owned_registry: Option<scope::ValidatedOwnedRegistry>,
 }
-#[derive(Default)]
+/// A borrowed, already authenticated CURRENT; only the locked writer mints it.
+pub(crate) struct LockedCurrent<'a> {
+    store: &'a ProductStore,
+    _lock: &'a files::WriteLock,
+    snapshot: &'a ProjectSnapshot,
+    pointer: Pointer,
+    generation: u64,
+    identity: ValidationIdentity,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCKED_CURRENT_TEST_MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl LockedCurrent<'_> {
+    /// Still read and check CURRENT and its object. Only an exact-byte repeat
+    /// can avoid parsing and canonicalizing the same authenticated snapshot.
+    pub(crate) fn matches(
+        &self, store: &ProductStore, expected: &ProjectSnapshot,
+    ) -> Result<bool> {
+        if !Arc::ptr_eq(&self.store.root, &store.root)
+            || !Arc::ptr_eq(&self.store.validation_cache, &store.validation_cache)
+            || !Arc::ptr_eq(&self.store.upgrade_requires_reopen, &store.upgrade_requires_reopen)
+        {
+            return Ok(store.load()? == *expected);
+        }
+        let result = (|| {
+            let mut allocations = AllocationContext::new();
+            let (pointer, bytes) = store.read_current_input(&mut allocations)?;
+            let exact = {
+                let cache = store.validation_cache_guard();
+                cache.generation == Some(self.generation) && cache.verified.as_ref().is_some_and(|live| {
+                    live.pointer == pointer && pointer == self.pointer && live.bytes == bytes
+                        && live.identity == self.identity
+                        && ProductStore::validation_identity(self.snapshot) == self.identity
+                })
+            };
+            if exact {
+                store.pinned()?;
+                store.require_upgrade_complete(self.snapshot)?;
+                #[cfg(test)]
+                LOCKED_CURRENT_TEST_MATCHES.with(|matches| matches.set(matches.get() + 1));
+                return Ok(self.snapshot == expected);
+            }
+            store.finish_current_input(
+                pointer, bytes, false, &mut allocations, &mut AllocationContext::new(), None,
+                |snapshot, _| {
+                    store.require_upgrade_complete(snapshot)?;
+                    Ok(snapshot == expected)
+                },
+            )
+        })();
+        if result.is_err() {
+            store.clear_validation_cache();
+        }
+        result
+    }
+}
+
 struct ValidationCache {
+    generation: Option<u64>,
     verified: Option<ValidatedSnapshot>,
     #[cfg(test)]
     hits: usize,
     #[cfg(test)]
     validations: usize,
+}
+impl Default for ValidationCache {
+    fn default() -> Self {
+        Self {
+            generation: Some(0), verified: None,
+            #[cfg(test)] hits: 0,
+            #[cfg(test)] validations: 0,
+        }
+    }
+}
+impl ValidationCache {
+    fn install(&mut self, checked: ValidatedSnapshot) {
+        // On exhaustion, ordinary validation still works; no locked token
+        // can be issued or subsequently use the fast path.
+        self.generation = self.generation.and_then(|n| n.checked_add(1));
+        self.verified = Some(checked);
+    }
 }
 impl ProductStore {
     fn validation_cache_guard(&self) -> MutexGuard<'_, ValidationCache> {
@@ -347,6 +424,47 @@ impl ProductStore {
             && validated.pointer.project_id == snapshot.data.project_id)
             .then(|| validated.owned_registry.clone())
             .flatten()
+    }
+    fn load_locked_current(
+        &self, _lock: &files::WriteLock,
+    ) -> Result<(ProjectSnapshot, Option<(Pointer, u64)>)> {
+        let result = (|| {
+            let mut allocations = AllocationContext::new();
+            let (pointer, bytes) = self.read_current_input(&mut allocations)?;
+            let mut proof = None;
+            let snapshot = self.finish_current_input(
+                pointer, bytes, false, &mut allocations, &mut AllocationContext::new(),
+                Some(&mut proof), |snapshot, _| Ok::<_, StoreError>(snapshot.clone()),
+            )?;
+            self.require_upgrade_complete(&snapshot)?;
+            Ok((snapshot, proof))
+        })();
+        if result.is_err() { self.clear_validation_cache(); }
+        result
+    }
+
+    fn locked_current<'a>(
+        &'a self, lock: &'a files::WriteLock, snapshot: &'a ProjectSnapshot,
+        proof: Option<(Pointer, u64)>,
+    ) -> Option<LockedCurrent<'a>> {
+        let (pointer, generation) = proof?;
+        Some(LockedCurrent {
+            store: self, _lock: lock, snapshot, pointer, generation,
+            identity: Self::validation_identity(snapshot),
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn locked_current_matches_for_test() -> usize {
+        LOCKED_CURRENT_TEST_MATCHES.with(std::cell::Cell::get)
+    }
+    #[cfg(test)]
+    pub(crate) fn with_locked_current_for_test<T>(
+        &self, inspect: impl FnOnce(&LockedCurrent<'_>, &ProjectSnapshot) -> T,
+    ) -> T {
+        let lock = self.root.lock().unwrap();
+        let (current, proof) = self.load_locked_current(&lock).unwrap();
+        let checked = self.locked_current(&lock, &current, proof).unwrap();
+        inspect(&checked, &current)
     }
     fn validation_identity(snapshot: &ProjectSnapshot) -> ValidationIdentity {
         let runtime = LocalRuntime::default();
@@ -677,8 +795,13 @@ impl ProductStore {
         &self,
         allocations: &mut AllocationContext,
     ) -> Result<ProjectSnapshot> {
+        self.load_with_decode_contexts(allocations, &mut AllocationContext::new())
+    }
+    #[cfg(test)]
+    pub(crate) fn load_with_decode_contexts(&self, allocations: &mut AllocationContext,
+        json_allocations: &mut AllocationContext) -> Result<ProjectSnapshot> {
         let result = self
-            .load_current_with_archive_allocations(false, allocations, |snapshot, _| {
+            .load_current_with_archive_allocations(false, allocations, json_allocations, |snapshot, _| {
                 Ok(snapshot.clone())
             })
             .and_then(|snapshot| {
@@ -724,12 +847,13 @@ impl ProductStore {
         E: From<StoreError>,
     {
         let mut allocations = AllocationContext::new();
-        self.load_current_with_archive_allocations(include_archive, &mut allocations, consume)
+        self.load_current_with_archive_allocations(include_archive, &mut allocations, &mut AllocationContext::new(), consume)
     }
     fn load_current_with_archive_allocations<T, E>(
         &self,
         include_archive: bool,
         allocations: &mut AllocationContext,
+        json_allocations: &mut AllocationContext,
         consume: impl FnOnce(
             &ProjectSnapshot,
             Option<&scope::ValidatedOwnedArchive<'_>>,
@@ -738,6 +862,11 @@ impl ProductStore {
     where
         E: From<StoreError>,
     {
+        let (pointer, bytes) = self.read_current_input(allocations)?;
+        self.finish_current_input(pointer, bytes, include_archive, allocations, json_allocations, None, consume)
+    }
+
+    fn read_current_input(&self, allocations: &mut AllocationContext) -> Result<(Pointer, Vec<u8>)> {
         if self
             .upgrade_requires_reopen
             .load(std::sync::atomic::Ordering::Acquire)
@@ -757,11 +886,25 @@ impl ProductStore {
         if pointer.version != FORMAT {
             return Err(StoreError::UnsupportedFormat(pointer.version).into());
         }
-        let bytes = self.root.read(
+        let bytes = self.root.read_snapshot(
             &format!("object-{}.json", pointer.object.as_str()),
             MAX_STORE_BYTES,
-        ).map_err(StoreError::from)?;
-        let snapshot: ProjectSnapshot = json::parse(&bytes).map_err(StoreError::from)?;
+            |bytes, len| crate::product_alloc::try_reserve(
+                bytes, len, allocations, AllocationSite::Bytes,
+            ).map_err(StoreError::from),
+        )?;
+        Ok((pointer, bytes))
+    }
+
+    fn finish_current_input<T, E>(
+        &self, pointer: Pointer, bytes: Vec<u8>, include_archive: bool,
+        allocations: &mut AllocationContext, json_allocations: &mut AllocationContext,
+        mut locked_proof: Option<&mut Option<(Pointer, u64)>>,
+        consume: impl FnOnce(
+            &ProjectSnapshot, Option<&scope::ValidatedOwnedArchive<'_>>,
+        ) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> where E: From<StoreError> {
+        let snapshot = json::parse_snapshot_with_allocations(&bytes, json_allocations)?;
         if canonical_digest(IdentityDomain::Data, &snapshot).map_err(StoreError::from)? != pointer.object {
             return Err(StoreError::Corrupt(
                 "snapshot checksum mismatch; use a verified checkpoint".into(),
@@ -786,6 +929,9 @@ impl ProductStore {
                 None
             };
             if reused {
+                if let Some(proof) = locked_proof.as_deref_mut() {
+                    *proof = cache.generation.map(|generation| (pointer.clone(), generation));
+                }
                 #[cfg(test)]
                 {
                     cache.hits += 1;
@@ -806,7 +952,7 @@ impl ProductStore {
             // pointer, bytes and verifier identity below. Referenced intention
             // objects are still independently read by archive admission.
             snapshot.validate_container()?;
-            let archive = scope::verify_snapshot_with_archive(&snapshot)?;
+            let archive = scope::verify_snapshot_with_allocations(&snapshot, allocations)?;
             let owned_registry = archive.as_ref().map(|archive| archive.registry());
             runtime.start(
                 snapshot.program()?,
@@ -817,12 +963,14 @@ impl ProductStore {
                 identity.limits.clone(),
             ).map_err(StoreError::from)?;
             self.pinned()?;
-            self.validation_cache_guard().verified = Some(ValidatedSnapshot {
-                pointer,
-                bytes,
-                identity,
-                owned_registry,
-            });
+            {
+                let mut cache = self.validation_cache_guard();
+                let proof_pointer = locked_proof.as_ref().map(|_| pointer.clone());
+                cache.install(ValidatedSnapshot { pointer, bytes, identity, owned_registry });
+                if let Some(proof) = locked_proof {
+                    *proof = proof_pointer.zip(cache.generation);
+                }
+            }
             if include_archive { archive } else { None }
         } else if include_archive {
             // The cache token matches this freshly read pointer, bytes and
@@ -1006,7 +1154,7 @@ impl ProductStore {
             return Err(StoreError::Interrupted(FaultPoint::AfterPointer));
         }
         if applied_transition_verified {
-            self.validation_cache_guard().verified = Some(ValidatedSnapshot {
+            self.validation_cache_guard().install(ValidatedSnapshot {
                 pointer,
                 bytes,
                 identity: Self::validation_identity(snapshot),

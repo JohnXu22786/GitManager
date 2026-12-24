@@ -281,6 +281,7 @@ impl ProductStore {
         decisions: &DecisionGraph,
         verify: F,
         verify_retry: V,
+        runtime_cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         #[cfg(test)] fault: Option<FaultPoint>,
     ) -> Result<ProjectSnapshot>
     where
@@ -293,6 +294,16 @@ impl ProductStore {
         ) -> Result<()>,
         V: FnOnce(&ProjectSnapshot) -> Result<()>,
     {
+        let poll = || -> Result<()> {
+            use std::sync::atomic::Ordering;
+            if prepared.cancelled.load(Ordering::Relaxed)
+                || runtime_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Err(StoreError::Runtime(AdapterError::Cancelled));
+            }
+            Ok(())
+        };
+        poll()?;
         let _lock = self.root.lock()?;
         let current = self.load()?;
         let request = prepared.request(mode, &adoption.plan, decisions)?;
@@ -437,6 +448,7 @@ impl ProductStore {
             RuntimeLimits::default(),
             &next.artifacts,
         )?;
+        poll()?;
         self.save(
             &next,
             true,

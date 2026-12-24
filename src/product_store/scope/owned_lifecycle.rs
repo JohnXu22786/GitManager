@@ -144,9 +144,14 @@ fn replay(
     let runtime = LocalRuntime::with_cancellation(meter.cancelled());
     let active_program = snapshot.program()?;
     let committed_owned = matches!(&snapshot.scope, ScopeEnvelope::OwnedV2(state) if !state.layers.is_empty());
-    let owned_context = if matches!(&snapshot.scope, ScopeEnvelope::OwnedV2(_)) {
-        Some(super::owned_replay::OwnedExecutionContext::new(snapshot)?)
+    // Rehearsals alone have no committed producer or protected execution
+    // recipe. Their active program must still be ordinary source.
+    let owned_context = if committed_owned {
+        Some(super::owned_replay::OwnedExecutionContext::for_lifecycle(snapshot, meter)?)
     } else {
+        if matches!(&snapshot.scope, ScopeEnvelope::OwnedV2(_)) {
+            super::compiler::reject_reserved(&active_program.program)?;
+        }
         None
     };
     let mut checks = ProjectionValidation::default();
@@ -184,11 +189,11 @@ fn replay(
         let use_context = program == active_program || committed_owned;
         let run = if let Some(context) = owned_context.as_ref().filter(|_| use_context) {
             let admission = if program == active_program {
-                context.begin_replay(
+                context.begin_replay_metered(
                     program,
                     scenario,
                     &snapshot.decisions,
-                    meter.cancelled(),
+                    meter.take_for_replay()?,
                 )?
             } else {
                 context.begin_append_only_candidate_replay(
@@ -196,17 +201,20 @@ fn replay(
                     scenario,
                     &snapshot.decisions,
                     request,
-                    meter.cancelled(),
+                    meter.take_for_replay()?,
                 )?
             };
-            runtime.replay_admitted(
+            let limits = admission.meter.lock().map_err(|_| refuse("lifecycle", "replay meter poisoned"))?.runtime()?;
+            let replayed = runtime.replay_admitted(
                 program,
                 scenario,
                 &snapshot.decisions,
-                meter.runtime()?,
+                limits,
                 "lifecycle-support",
                 Some(admission.as_ref()),
-            )?
+            );
+            *meter = admission.meter.into_inner().map_err(|_| refuse("lifecycle", "replay meter poisoned"))?;
+            replayed?
         } else {
             runtime.replay(
                 program,

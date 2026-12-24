@@ -56,7 +56,7 @@ fn inherited_completion_semantics_match<'a>(
 ) -> bool {
     inherited.all(|semantics| semantics == current)
 }
-fn retained_projection_saved_field(expr: &Expr, binding: &str) -> Option<Id> {
+pub(super) fn retained_projection_saved_field(expr: &Expr, binding: &str) -> Option<Id> {
     let Expr::If { condition, then_value, .. } = expr else { return None; };
     let Expr::Field { record: condition_record, field: sealed } = condition.as_ref() else { return None; };
     let Expr::Variable { name: condition_binding } = condition_record.as_ref() else { return None; };
@@ -117,33 +117,50 @@ fn inherited_active_metadata_prefix(proof: &VerifiedOwnedPreviewPlan) -> Option<
     ].iter().all(|(id, ty)| fields.get(id.as_str()).is_some_and(|actual| **actual == *ty))
         .then_some(prefix)
 }
-/// A state-only continuation reuses the already authenticated capture cells.
-/// Its protected origin must therefore remain the identity that produced
-/// those cells. Recover it from the exact generated field prefix and require
-/// every row's seal/origin pair to agree; the caller has already authenticated
-/// this snapshot against the committed OwnedV2 registry.
-fn inherited_active_metadata_identity(proof: &VerifiedOwnedPreviewPlan) -> AdmissionResult<Digest> {
+/// Storage survives evolution. Authenticate each origin against the writers
+/// for that storage and use the active writer for future completions.
+fn inherited_active_metadata_identity(
+    proof: &VerifiedOwnedPreviewPlan, meter: &mut ProofMeter,
+) -> AdmissionResult<Digest> {
     let prefix = inherited_active_metadata_prefix(proof)
         .ok_or_else(|| refuse("composition", "inherited OwnedV2 capture prefix is not exact"))?;
-    let operation_prefix = format!("{RESERVED_PREFIX}op_");
-    let raw = prefix.strip_prefix(&operation_prefix)
-        .ok_or_else(|| refuse("composition", "inherited OwnedV2 identity prefix is invalid"))?;
-    let identity = Digest::from_owned_lower_hex(raw.to_owned())
-        .ok_or_else(|| refuse("composition", "inherited OwnedV2 identity is invalid"))?;
-    for row in proof.snapshot.data.records.iter()
-        .filter(|row| row.entity == proof.request.inventory.sources.root_entity)
+    let registry = meter.predecessor(&proof.snapshot)?;
+    let active = registry.resolve(proof.snapshot.program()?)?.metadata();
+    if active.root != proof.request.inventory.sources.root_entity
+        || active.sealed != format!("{prefix}_sealed") || active.origin != format!("{prefix}_origin")
     {
-        let sealed = match row.values.get(&format!("{prefix}_sealed")) {
+        return Err(refuse("composition", "active producer does not own inherited storage"));
+    }
+    // predecessor() replays each writer's exact interval, including the sealing
+    // event and its origin; a later epoch cannot claim an earlier completion.
+    // Here check storage membership without allocating a per-call writer index.
+    for row in &proof.snapshot.data.records {
+        meter.charge(1)?;
+        if row.entity != active.root { continue; }
+        let sealed = match row.values.get(&active.sealed) {
             Some(DataValue::Boolean { value }) => *value,
             _ => return Err(refuse("composition", "inherited seal is missing or invalid")),
         };
-        match (sealed, row.values.get(&format!("{prefix}_origin"))) {
-            (true, Some(DataValue::Text { value })) if value == identity.as_str() => {}
+        match (sealed, row.values.get(&active.origin)) {
+            (true, Some(DataValue::Text { value })) => {
+                let mut found = false;
+                for recipe in registry.recipes.values() {
+                    meter.charge(1)?;
+                    let writer = recipe.metadata();
+                    if writer.root == active.root && writer.sealed == active.sealed
+                        && writer.origin == active.origin && writer.identity.as_str() == value
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found { return Err(refuse("composition", "inherited seal/origin provenance differs")); }
+            }
             (false, Some(DataValue::Null)) => {}
             _ => return Err(refuse("composition", "inherited seal/origin provenance differs")),
         }
     }
-    Ok(identity)
+    Ok(active.identity.clone())
 }
 pub(super) fn literal(value: DataValue, value_type: Type) -> Expr {
     Expr::Literal { value, value_type }
@@ -297,8 +314,14 @@ pub(super) fn rebind(expr: &Expr, from: &str, to: &str) -> Expr {
     result
 }
 impl Metadata {
-    fn new(proof: &VerifiedOwnedPreviewPlan, owned: Option<&Digest>) -> AdmissionResult<Self> {
-        let preview_identity = canonical_digest(
+    fn new(proof: &VerifiedOwnedPreviewPlan, owned: Option<&Digest>, meter: &mut ProofMeter, legacy: bool) -> AdmissionResult<Self> {
+        let preview_identity = if legacy {
+            // The original single-layer v2 tuple predates the explicit baseline.
+            canonical_digest(IdentityDomain::Evidence, &(
+                "owned-preview-compiler/1", LOWERING_VERSION, RUNTIME_VERSION, DRIVER_VERSION,
+                &proof.snapshot, &proof.candidate, &proof.request, &proof.report, &proof.captured,
+            ))?
+        } else { canonical_digest(
             IdentityDomain::Evidence,
             &(
                 "owned-preview-compiler/1",
@@ -312,7 +335,7 @@ impl Metadata {
                 &proof.report,
                 &proof.captured,
             ),
-        )?;
+        )? };
         let generated_identity = match owned {
             Some(layer) => canonical_digest(
                 IdentityDomain::Evidence,
@@ -327,7 +350,7 @@ impl Metadata {
         };
         let inherited_noop = inherited_state_only_append(proof);
         let identity = if inherited_noop {
-            inherited_active_metadata_identity(proof)?
+            inherited_active_metadata_identity(proof, meter)?
         } else {
             generated_identity
         };
@@ -984,7 +1007,7 @@ pub(super) fn compile(
     proof: &VerifiedOwnedPreviewPlan,
     meter: &mut ProofMeter,
 ) -> AdmissionResult<(CapturedProgram, Metadata)> {
-    compile_inner(proof, meter, None)
+    compile_inner(proof, meter, None, false)
 }
 pub(super) fn compile_owned(
     proof: &VerifiedOwnedPreviewPlan,
@@ -1004,15 +1027,26 @@ pub(super) fn compile_owned(
             "insufficient exact-counter range for bounded execution",
         ));
     }
-    compile_inner(proof, meter, Some(layer))
+    compile_inner(proof, meter, Some(layer), false)
+}
+pub(super) fn compile_original_v2(
+    proof: &VerifiedOwnedPreviewPlan, layer: &Digest, meter: &mut ProofMeter,
+) -> AdmissionResult<(CapturedProgram, Metadata)> {
+    if proof.snapshot.program()? != &proof.baseline
+        || matches!(&proof.snapshot.scope, ScopeEnvelope::OwnedV2(state) if !state.layers.is_empty())
+    {
+        return Err(refuse("composition", "legacy compiler requires the original first entry"));
+    }
+    compile_inner(proof, meter, Some(layer), true)
 }
 fn compile_inner(
     proof: &VerifiedOwnedPreviewPlan,
     meter: &mut ProofMeter,
     owned: Option<&Digest>,
+    legacy: bool,
 ) -> AdmissionResult<(CapturedProgram, Metadata)> {
     meter.charge(1)?;
-    let metadata = Metadata::new(proof, owned)?;
+    let metadata = Metadata::new(proof, owned, meter, legacy)?;
     let inherited_owned = owned.is_some()
         && proof.baseline.program.entities.iter().any(|entity|
             entity.fields.iter().any(|field| field.id.starts_with(RESERVED_PREFIX)));

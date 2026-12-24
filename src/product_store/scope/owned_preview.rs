@@ -85,6 +85,10 @@ pub(super) fn initialize_frame(
         original.validate()?;
         return Ok(original.clone());
     }
+    let inherited: BTreeSet<_> = original.schema.iter()
+        .filter(|entity| entity.id == metadata.root)
+        .flat_map(|entity| entity.fields.iter().map(|field| &field.id))
+        .collect();
     let mut data = original.clone();
     for entity in &target.program.entities {
         if let Some(prior) = data.schema.iter_mut().find(|e| e.id == entity.id) {
@@ -106,8 +110,9 @@ pub(super) fn initialize_frame(
     {
         meter.charge(1)?;
         row.values
-            .extend(metadata.defaults(proof, member(proof, row, true))?);
-        if let Some(revision) = &metadata.revision {
+            .extend(metadata.defaults(proof, member(proof, row, true))?
+                .into_iter().filter(|(key, _)| !inherited.contains(key)));
+        if let Some(revision) = metadata.revision.as_ref().filter(|id| !inherited.contains(*id)) {
             row.values.insert(
                 revision.clone(),
                 DataValue::Integer {
@@ -125,6 +130,7 @@ pub(super) fn initialize_frame(
                 return Err(refuse(&row.id, "incomplete initial capture"));
             }
             for (key, p) in metadata.saved.iter().zip(&proof.report.projections) {
+                if inherited.contains(key) { continue; }
                 row.values.insert(
                     key.clone(),
                     captured
@@ -154,7 +160,7 @@ pub(super) fn initialize_frame(
     let fields: BTreeSet<_> = metadata.fields(proof).into_iter().map(|f| f.id).collect();
     for row in &mut stripped.records {
         if row.entity == metadata.root {
-            row.values.retain(|id, _| !fields.contains(id));
+            row.values.retain(|id, _| inherited.contains(id) || !fields.contains(id));
         }
     }
     if stripped != *original {

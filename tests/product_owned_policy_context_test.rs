@@ -619,7 +619,20 @@ fn completed_intervals_exact_original_source_derive_cost() {
         &sources(&a1,&b1),&layer,"evolve-active",ProofBudget::default(),cancel()).unwrap();
     assert_eq!(report.disposition,CheckDisposition::Ready);
     let install=engine(&store).prepare_owned_implementation_evolution(&store,prepared,"evolve-active").unwrap();
+    let (before_count, after_count) = product_decisions::locked_retained_matches_for_test();
+    let previous_matches = ProductStore::locked_current_matches_for_test();
+    let (checked_seed, checked_all) = product_store::scope::checked_retained_replay_counts();
     let current=engine(&store).adopt(&store,&install).unwrap();
+    assert!(ProductStore::locked_current_matches_for_test() > previous_matches,
+        "the production transition must confirm live CURRENT using the locked comparison");
+    let (retained_before, retained_after) = product_decisions::locked_retained_matches_for_test();
+    assert!(retained_before > before_count && retained_after > after_count,
+        "the retained scene must physically confirm exact CURRENT on both sides of replay");
+    assert_eq!(retained_before - before_count, retained_after - after_count);
+    let (after_seed, after_all) = product_store::scope::checked_retained_replay_counts();
+    assert!(after_seed > checked_seed);
+    assert!(after_all - checked_all > after_seed - checked_seed,
+        "real retained proof must verify both the seed and live applied input histories");
     let pointer=std::fs::read(dir.path().join("store/CURRENT")).unwrap();
     current.assert_completed_source_derive_for_test();
     assert_eq!(store.load().unwrap(),current);
@@ -685,4 +698,78 @@ fn cold_historical_serialization_genuine_four_epochs() {
     let reopened=product_backup::open_verified(&fixture.dir.path().join("store"),None).unwrap().store;
     assert_eq!(reopened.load().unwrap(),current);
     assert_eq!(std::fs::read(fixture.dir.path().join("store/CURRENT")).unwrap(),pointer);
+}
+
+#[test]
+fn locked_current_exact_read_preserves_strict_changed_and_corrupt_object_rejections() {
+    let (dir, store, _, _) = archive_policy_small_basis();
+    let root = dir.path().join("store");
+    let initial_pointer = std::fs::read(root.join("CURRENT")).unwrap();
+    add(&store, "locked-current-comparator-marker", "comparator marker");
+    let latest = store.load().unwrap();
+    let latest_pointer = std::fs::read(root.join("CURRENT")).unwrap();
+    let pointer_path = root.join("CURRENT");
+    let raw_pointer: serde_json::Value = serde_json::from_slice(&latest_pointer).unwrap();
+    let object = root.join(format!("object-{}.json", raw_pointer["object"].as_str().unwrap()));
+    let raw = std::fs::read(&object).unwrap();
+    store.with_locked_current_for_test(|locked, expected| {
+        assert_eq!(*expected, latest);
+        let initial_stats = store.validation_cache_stats();
+        assert!(locked.matches(&store, expected).unwrap());
+        assert_eq!(store.validation_cache_stats(), initial_stats, "exact fast path doesn't alter cache");
+        let mut equivalent = raw.clone();
+        equivalent.push(b' ');
+        std::fs::write(&object, &equivalent).unwrap();
+        assert!(locked.matches(&store, expected).unwrap());
+        assert_eq!(store.validation_cache_stats().1, initial_stats.1 + 1,
+            "semantically equal but nonidentical bytes take the original strict path");
+        for invalid in [b"{".as_slice(), b"{\"revision\":0,\"revision\":0}".as_slice()] {
+            std::fs::write(&object, invalid).unwrap();
+            let observed = format!("{:?}", locked.matches(&store, expected).unwrap_err());
+            assert_eq!(observed, format!("{:?}", store.load().unwrap_err()));
+        }
+        std::fs::write(&object, &raw).unwrap();
+        let after_corruption = store.validation_cache_stats();
+        assert!(locked.matches(&store, expected).unwrap());
+        assert_eq!(store.validation_cache_stats().1, after_corruption.1 + 1,
+            "restored original bytes must fully revalidate after cache was cleared");
+        for (key, invalid) in [
+            ("version", serde_json::json!(999)),
+            ("magic", serde_json::json!("wrong")),
+            ("revision", serde_json::json!(99999)),
+            ("project_id", serde_json::json!("wrong-project")),
+        ] {
+            let mut changed = raw_pointer.clone();
+            changed[key] = invalid;
+            std::fs::write(&pointer_path, serde_json::to_vec(&changed).unwrap()).unwrap();
+            let observed = format!("{:?}", locked.matches(&store, expected).unwrap_err());
+            assert_eq!(observed, format!("{:?}", store.load().unwrap_err()));
+        }
+        std::fs::write(&pointer_path, &initial_pointer).unwrap();
+        assert!(!locked.matches(&store, expected).unwrap());
+        assert_ne!(store.load().unwrap(), *expected, "different valid snapshot remains visible");
+        std::fs::write(&pointer_path, &latest_pointer).unwrap();
+        assert!(locked.matches(&store, expected).unwrap());
+    });
+    assert_eq!(std::fs::read(pointer_path).unwrap(), latest_pointer);
+    assert_eq!(std::fs::read(object).unwrap(), raw);
+    assert_eq!(store.load().unwrap(), latest);
+}
+
+#[test]
+fn retained_target_proof_preserves_real_history_errors_and_remaining_steps() {
+    let (dir, store, a, b) = archive_policy_small_basis();
+    let snapshot = archive_policy_adopt_small(&store, &a, &b, false);
+    let current_path = dir.path().join("store/CURRENT");
+    let pointer = std::fs::read(&current_path).unwrap();
+    let decision = snapshot.decisions.decisions.iter()
+        .find(|d| d.status == DecisionStatus::Active).unwrap();
+    let archive = product_decisions::IntentArchive::new(store.clone());
+    let scenes = archive.accepted_scenes(decision).unwrap();
+    let token = product_store::scope::RetainedScene::from_verified_archive_parts(
+        &snapshot, decision, &scenes[0], &decision.witness,
+    ).unwrap();
+    product_store::scope::assert_checked_retained_target_parity_for_test(&snapshot, &token).unwrap();
+    assert_eq!(std::fs::read(current_path).unwrap(), pointer);
+    assert_eq!(store.load().unwrap(), snapshot);
 }

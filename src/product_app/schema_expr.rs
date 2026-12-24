@@ -87,7 +87,7 @@ enum NotValidation {
 }
 
 impl Expr {
-    fn decode_iterative(mut value:Value,m:InputMode,cx:&mut AllocationContext)->Result<Self,Error>{
+    fn decode_iterative(mut value:Value,mut m:InputMode,cx:&mut AllocationContext)->Result<Self,Error>{
         // A maximal valid JSON input may contain 64 nested unary expressions.
         // Keep these schema frames bounded and local instead of recursively
         // entering the large generated enum decoder for every `Expr::Not`.
@@ -102,6 +102,7 @@ impl Expr {
             checks[depth]=check;
             depth+=1;
             value=child;
+            m=InputMode::BufferedContent;
         }
         let mut decoded=Self::decode_variant(value,m,cx)?;
         while depth>0 {
