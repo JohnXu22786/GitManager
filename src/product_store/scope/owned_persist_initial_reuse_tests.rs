@@ -1312,3 +1312,122 @@ fn original_errors_and_current_frame_remain_visible() {
         ordinary_meter.remaining_units_for_test()
     );
 }
+
+#[test]
+fn lifecycle_admission_refusals_return_the_live_meter() {
+    use crate::product_alloc::AllocationContext;
+    use std::sync::atomic::Ordering;
+
+    let (snapshot, _, candidate, _) = initial_fixture();
+    let context = super::super::owned_replay::OwnedExecutionContext::new(&snapshot).unwrap();
+    let target = snapshot.program().unwrap();
+    let scenario = ScenarioSpec {
+        version: 1,
+        id: "meter-return".into(),
+        label: "Meter return".into(),
+        seed: snapshot.data.clone(),
+        session: snapshot.session.clone(),
+        clock_day: snapshot.clock_day,
+        random_seed: 0,
+        inputs: vec![SemanticInput::Observe { point: "witness".into() }],
+        validity: vec![],
+    };
+
+    // Seed the caller cursor using the actual persisted-reconstruction path,
+    // not a synthetic allocation at an unrelated replay callback. This
+    // includes the genuine producer epoch allocation.
+    let mut history = AllocationContext::new();
+    assert!(super::super::verify_snapshot_with_allocations(&snapshot, &mut history)
+        .unwrap().is_some());
+    let growths = history.growth_requests();
+    assert!(growths > 0);
+
+    let mut proof_meter = meter();
+    std::mem::swap(&mut proof_meter.history_allocations, &mut history);
+    let mut wrong_graph = snapshot.decisions.clone();
+    wrong_graph.version = 0;
+    proof_meter.with_authenticated_reconstruction(|live| {
+        let before = live.remaining_units_for_test();
+        let window = live.replay_window_for_test();
+        assert!(window.2);
+        let error = context.begin_lifecycle_replay(target, &scenario, &wrong_graph, live)
+            .err().expect("wrong graph must refuse before mint");
+        assert!(matches!(error, StoreError::Invalid(message) if message == "Common factual admission: owned protected history: replay graph differs from authenticated context"));
+        assert_eq!(live.remaining_units_for_test(), before - 1);
+        assert_eq!(live.replay_window_for_test(), window);
+        assert_eq!(live.history_allocations.growth_requests(), growths);
+
+        // The actual retained candidate/request from the fixture is historical
+        // at this point. Deliberately use a wrong graph: the first append-only
+        // gate must refuse before examining its stale request/source binding.
+        let layer = snapshot.owned_scope().unwrap().layers.values().next().unwrap();
+        let before = live.remaining_units_for_test();
+        let error = context.begin_append_only_candidate_replay(
+            &candidate, &scenario, &wrong_graph, &layer.request, live,
+        ).err().expect("wrong append-only graph must refuse before mint");
+        assert!(matches!(error, StoreError::Invalid(message) if message == "Common factual admission: owned protected history: append-only candidate replay frame differs from current owned basis"));
+        assert_eq!(live.remaining_units_for_test(), before - 1);
+        assert_eq!(live.replay_window_for_test(), window);
+        assert_eq!(live.history_allocations.growth_requests(), growths);
+        Ok(())
+    }).unwrap();
+    assert!(!proof_meter.authenticated_reconstruction_cache());
+
+    // Each case mints a real active-target admission, then refuses at the
+    // actual runtime limit check. Test staging does not change runtime limits.
+    for mode in 0..3 {
+        proof_meter.with_authenticated_reconstruction(|live_meter| {
+            let window = live_meter.replay_window_for_test();
+            assert!(window.2);
+            let admission = context.begin_lifecycle_replay(
+                target, &scenario, &snapshot.decisions, live_meter,
+            ).unwrap();
+            let secondary = cancel();
+            let primary;
+            let remaining;
+            let admitted_growths;
+            {
+                let mut live = admission.meter.lock().unwrap();
+                primary = live.cancelled();
+                live.watch_cancellation(&secondary);
+                if mode == 0 {
+                    let left = live.remaining_units_for_test();
+                    live.charge(left - 1).unwrap();
+                } else if mode == 1 {
+                    primary.store(true, Ordering::Relaxed);
+                } else {
+                    secondary.store(true, Ordering::Relaxed);
+                }
+                remaining = live.remaining_units_for_test();
+                admitted_growths = live.history_allocations.growth_requests();
+            }
+            let runtime = LocalRuntime::with_cancellation(primary.clone());
+            let error = super::super::owned_lifecycle::replay_with_lifecycle_admission(
+                admission, &runtime, target, &scenario, &snapshot.decisions, live_meter,
+            ).err().expect("actual runtime limit must refuse");
+            let expected = if mode == 0 {
+                "Common factual admission: budget: cumulative proof/initialization budget exhausted"
+            } else {
+                "Common factual admission: budget: cancelled or cumulative elapsed budget exhausted"
+            };
+            assert!(matches!(error, StoreError::Invalid(message) if message == expected));
+            assert_eq!(live_meter.remaining_units_for_test(), remaining);
+            assert_eq!(live_meter.replay_window_for_test(), window);
+            assert_eq!(live_meter.history_allocations.growth_requests(), admitted_growths);
+            assert!(Arc::ptr_eq(&live_meter.cancelled(), &primary));
+            if mode != 0 {
+                assert!(matches!(live_meter.charge(0), Err(StoreError::Invalid(message)) if message == expected));
+            }
+            primary.store(false, Ordering::Relaxed);
+            secondary.store(false, Ordering::Relaxed);
+            Ok(())
+        }).unwrap();
+        assert!(!proof_meter.authenticated_reconstruction_cache());
+        // Replenish only by constructing a fresh test meter for the next
+        // independent case; never replenish the refusing production meter.
+        // Keep the cursor for each independent case, not its spent budget.
+        let mut next_meter = meter();
+        std::mem::swap(&mut next_meter.history_allocations, &mut proof_meter.history_allocations);
+        proof_meter = next_meter;
+    }
+}

@@ -15,6 +15,31 @@ pub struct LifecycleWitness {
     pub completed: RecordRef,
     pub unfinished: RecordRef,
 }
+// A successful mint temporarily owns the live meter. Never propagate a
+// runtime/limit error until that meter has been returned to its caller.
+pub(super) fn replay_with_lifecycle_admission(
+    admission: Box<super::owned_replay::OwnedRunAdmission>,
+    runtime: &LocalRuntime,
+    program: &CapturedProgram,
+    scenario: &ScenarioSpec,
+    graph: &DecisionGraph,
+    meter: &mut ProofMeter,
+) -> AdmissionResult<RunEvidence> {
+    let replayed = (|| -> AdmissionResult<RunEvidence> {
+        let limits = admission.meter.lock().map_err(|_| refuse("lifecycle", "replay meter poisoned"))?.runtime()?;
+        Ok(runtime.replay_admitted(
+            program, scenario, graph, limits, "lifecycle-support", Some(admission.as_ref()),
+        )?)
+    })();
+    match admission.meter.into_inner() {
+        Ok(restored) => *meter = restored,
+        Err(poisoned) => {
+            *meter = poisoned.into_inner();
+            return Err(refuse("lifecycle", "replay meter poisoned"));
+        }
+    }
+    replayed
+}
 #[derive(Clone)]
 struct Disclosure {
     snapshot: Digest,
@@ -189,11 +214,11 @@ fn replay(
         let use_context = program == active_program || committed_owned;
         let run = if let Some(context) = owned_context.as_ref().filter(|_| use_context) {
             let admission = if program == active_program {
-                context.begin_replay_metered(
+                context.begin_lifecycle_replay(
                     program,
                     scenario,
                     &snapshot.decisions,
-                    meter.take_for_replay()?,
+                    meter,
                 )?
             } else {
                 context.begin_append_only_candidate_replay(
@@ -201,20 +226,12 @@ fn replay(
                     scenario,
                     &snapshot.decisions,
                     request,
-                    meter.take_for_replay()?,
+                    meter,
                 )?
             };
-            let limits = admission.meter.lock().map_err(|_| refuse("lifecycle", "replay meter poisoned"))?.runtime()?;
-            let replayed = runtime.replay_admitted(
-                program,
-                scenario,
-                &snapshot.decisions,
-                limits,
-                "lifecycle-support",
-                Some(admission.as_ref()),
-            );
-            *meter = admission.meter.into_inner().map_err(|_| refuse("lifecycle", "replay meter poisoned"))?;
-            replayed?
+            replay_with_lifecycle_admission(
+                admission, &runtime, program, scenario, &snapshot.decisions, meter,
+            )?
         } else {
             runtime.replay(
                 program,

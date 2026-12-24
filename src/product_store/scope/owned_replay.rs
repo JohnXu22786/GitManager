@@ -2029,10 +2029,18 @@ impl OwnedExecutionContext {
     ) -> Result<Box<dyn crate::product_runtime::ReplayAdmission>> {
         Ok(self.begin_replay_metered(target, scenario, graph, self.meter(cancelled)?)?)
     }
-    pub(super) fn begin_replay_metered(
+    fn begin_replay_metered(
         &self, target: &CapturedProgram, scenario: &ScenarioSpec, graph: &DecisionGraph,
         mut meter: ProofMeter,
     ) -> Result<Box<OwnedRunAdmission>> {
+        let operations = self.prepare_replay(target, scenario, graph, &mut meter)?;
+        Ok(self.mint_prepared_replay(target, scenario, graph, operations, false, meter))
+    }
+
+    fn prepare_replay(
+        &self, target: &CapturedProgram, scenario: &ScenarioSpec, graph: &DecisionGraph,
+        meter: &mut ProofMeter,
+    ) -> Result<Vec<Id>> {
         let historical = self.registry.recipes.values().any(|recipe| {
             let basis = recipe.basis();
             graph == &basis.decisions
@@ -2047,34 +2055,42 @@ impl OwnedExecutionContext {
         }
         meter.charge(0)?;
         meter.charge(canonical_bytes(&(scenario, graph))?.len() as u64)?;
-        self.verify_seed_with_meter(target, &scenario.seed, scenario.clock_day, &mut meter)?;
+        self.verify_seed_with_meter(target, &scenario.seed, scenario.clock_day, meter)?;
         let operations = self.operation_ids(target, scenario)?;
         if operations.len() != scenario.inputs.len() {
             return Err(err("incomplete replay operation IDs"));
         }
-        Ok(Box::new(OwnedRunAdmission {
-            context: self.clone(),
-            target: target.clone(),
-            scenario: scenario.clone(),
-            graph: graph.clone(),
-            initial_frame: (scenario.seed.clone(), scenario.clock_day),
-            operations,
-            allow_unregistered_candidate: false,
-            checked_retained_target: None,
-            meter: std::sync::Mutex::new(meter),
-        }))
+        Ok(operations)
     }
+
+    /// The live caller keeps its meter if preflight rejects.
+    pub(super) fn begin_lifecycle_replay(
+        &self, target: &CapturedProgram, scenario: &ScenarioSpec, graph: &DecisionGraph,
+        meter: &mut ProofMeter,
+    ) -> Result<Box<OwnedRunAdmission>> {
+        meter.charge(1)?;
+        let operations = self.prepare_replay(target, scenario, graph, meter)?;
+        Ok(self.mint_prepared_replay(target, scenario, graph, operations, false,
+            meter.take_for_replay_after_charge()))
+    }
+
     /// Mint a one-run admission only for the exact append-only source candidate
     /// used by ordinary lifecycle acceptance. Its inherited code and reserved
     /// schema are validated against the checked active recipe first.
     pub(super) fn begin_append_only_candidate_replay(
-        &self,
-        target: &CapturedProgram,
-        scenario: &ScenarioSpec,
-        graph: &DecisionGraph,
-        request: &OwnedPreviewRequest,
-        mut meter: ProofMeter,
+        &self, target: &CapturedProgram, scenario: &ScenarioSpec, graph: &DecisionGraph,
+        request: &OwnedPreviewRequest, meter: &mut ProofMeter,
     ) -> Result<Box<OwnedRunAdmission>> {
+        meter.charge(1)?;
+        let operations = self.prepare_append_only_candidate_replay(target, scenario, graph, request, meter)?;
+        Ok(self.mint_prepared_replay(target, scenario, graph, operations, true,
+            meter.take_for_replay_after_charge()))
+    }
+
+    fn prepare_append_only_candidate_replay(
+        &self, target: &CapturedProgram, scenario: &ScenarioSpec, graph: &DecisionGraph,
+        request: &OwnedPreviewRequest, meter: &mut ProofMeter,
+    ) -> Result<Vec<Id>> {
         if graph != &self.snapshot.decisions
             || scenario.seed != self.snapshot.data
             || scenario.session != self.snapshot.session
@@ -2089,7 +2105,7 @@ impl OwnedExecutionContext {
             active,
             target,
             &request.inventory.sources,
-            &mut meter,
+            meter,
         )?;
         if request.inventory.snapshot != canonical_digest(IdentityDomain::Data, &self.snapshot)?
             || request.inventory.sources.before != canonical_digest(IdentityDomain::Source, active)?
@@ -2099,17 +2115,24 @@ impl OwnedExecutionContext {
         }
         meter.charge(canonical_bytes(&(scenario, graph))?.len() as u64)?;
         let operations = scenario.replay_operation_ids()?;
-        Ok(Box::new(OwnedRunAdmission {
+        Ok(operations)
+    }
+
+    fn mint_prepared_replay(
+        &self, target: &CapturedProgram, scenario: &ScenarioSpec, graph: &DecisionGraph,
+        operations: Vec<Id>, allow_unregistered_candidate: bool, meter: ProofMeter,
+    ) -> Box<OwnedRunAdmission> {
+        Box::new(OwnedRunAdmission {
             context: self.clone(),
             target: target.clone(),
             scenario: scenario.clone(),
             graph: graph.clone(),
             initial_frame: (scenario.seed.clone(), scenario.clock_day),
             operations,
-            allow_unregistered_candidate: true,
+            allow_unregistered_candidate,
             checked_retained_target: None,
             meter: std::sync::Mutex::new(meter),
-        }))
+        })
     }
     pub(super) fn project_retained_scene(
         &self,

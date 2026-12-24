@@ -110,8 +110,7 @@ impl ProofMeter {
 
     // Move the live budget into an owned replay admission. The caller cannot
     // spend from the empty placeholder while the admission holds the meter.
-    pub(super) fn take_for_replay(&mut self) -> AdmissionResult<Self> {
-        self.charge(1)?;
+    pub(super) fn take_for_replay_after_charge(&mut self) -> Self {
         let empty = Self {
             left: 0, started: self.started, millis: self.millis,
             cancelled: self.cancelled.clone(),
@@ -123,7 +122,7 @@ impl ProofMeter {
             #[cfg(test)]
             adoption_diagnostic: self.adoption_diagnostic,
         };
-        Ok(std::mem::replace(self, empty))
+        std::mem::replace(self, empty)
     }
     pub(super) fn watch_cancellation(&mut self, token: &Arc<AtomicBool>) {
         self.additional_cancelled = Some(token.clone());
@@ -1536,6 +1535,9 @@ fn capture_frame_retained<'g, 's>(ready: ReadyCaptureSource<'g, 's, ProofMeter>,
 impl ProofMeter {
     pub(super) fn remaining_units_for_test(&self) -> u64 {
         self.left
+    }
+    pub(super) fn replay_window_for_test(&self) -> (Instant, u64, bool) {
+        (self.started, self.millis, self.authenticated_reconstruction)
     }
 }
 
