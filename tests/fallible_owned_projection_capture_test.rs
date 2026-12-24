@@ -359,13 +359,14 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     // this recovered two-layer registry.
     let mut owner_context = product_alloc::AllocationContext::new();
     let mut owner_baseline_history = product_alloc::AllocationContext::new();
-    let (baseline_owned, [composition_ordinal, layer_ordinal]) = observe_retained_key_growths_for_test(|| {
+    let (baseline_owned, [composition_ordinal, layer_ordinal], baseline_refusal) = observe_retained_key_growths_for_test(|| {
         cold().load_with_owner_allocation_contexts(
             &mut owner_baseline_history, &mut product_alloc::AllocationContext::new(),
             &mut owner_context,
         )
     });
     assert_eq!(baseline_owned.unwrap(), committed);
+    assert_eq!(baseline_refusal, None);
     let composition_ordinal = composition_ordinal.expect("real historical composition key growth");
     let layer_ordinal = layer_ordinal.expect("real historical layer key growth");
     assert!(composition_ordinal < layer_ordinal);
@@ -378,7 +379,7 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
             std::num::NonZeroUsize::new(nth).unwrap(), false,
         );
         let handle = cold();
-        let (load_result, observed) = observe_retained_key_growths_for_test(|| {
+        let (load_result, observed, refused) = observe_retained_key_growths_for_test(|| {
             handle.load_with_owner_allocation_contexts(
                 &mut product_alloc::AllocationContext::new(),
                 &mut product_alloc::AllocationContext::new(), &mut owner,
@@ -386,11 +387,15 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
         });
         if nth == composition_ordinal {
             assert_eq!(observed, [Some(composition_ordinal), None],
-                "must refuse at actual first historical composition key");
+                "must reach actual first historical composition key");
+            assert_eq!(refused, Some((0, nth)),
+                "injected refusal must originate at the historical composition key copy");
         }
         if nth == layer_ordinal {
             assert_eq!(observed, [Some(composition_ordinal), Some(layer_ordinal)],
-                "must refuse at actual first historical layer key");
+                "must reach actual first historical layer key");
+            assert_eq!(refused, Some((1, nth)),
+                "injected refusal must originate at the historical layer key copy");
         }
         let failure = match load_result {
             Err(product_store::StoreError::PointerCodec(
