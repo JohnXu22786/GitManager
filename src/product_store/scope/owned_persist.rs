@@ -1305,19 +1305,19 @@ pub(crate) fn observe_historical_receipt_growth_for_test<T>(
 
 #[cfg(test)]
 thread_local! {
-    // First actual digest-key growths in the historical composition and layer
-    // maps, respectively, plus the slot/ordinal of an actual injected failure
-    // at either copy. Unarmed calls do not retain observations.
-    static RETAINED_KEY_GROWTHS: std::cell::Cell<Option<([Option<usize>; 2], Option<(usize, usize)>)>> =
+    // First actual digest-key growths in the historical composition, layer,
+    // and rehearsal maps, respectively, plus the slot/ordinal of an actual
+    // injected failure at one of these copies. Unarmed calls retain nothing.
+    static RETAINED_KEY_GROWTHS: std::cell::Cell<Option<([Option<usize>; 3], Option<(usize, usize)>)>> =
         const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
 pub(crate) fn observe_retained_key_growths_for_test<T>(
     load: impl FnOnce() -> T,
-) -> (T, [Option<usize>; 2], Option<(usize, usize)>) {
+) -> (T, [Option<usize>; 3], Option<(usize, usize)>) {
     RETAINED_KEY_GROWTHS.with(|slots| {
-        assert_eq!(slots.replace(Some(([None; 2], None))), None, "nested retained key growth probe");
+        assert_eq!(slots.replace(Some(([None; 3], None))), None, "nested retained key growth probe");
         let result = load();
         let (reached, refused) = slots.replace(None).expect("armed retained key growth probe");
         (result, reached, refused)
@@ -1382,8 +1382,15 @@ fn retained_state(state: &OwnedScopeStateV2, revision: u64,
             .rehearsals
             .iter()
             .filter(|(_, p)| p.recorded_revision <= revision)
-            .map(|(id, p)| (id.clone(), p.clone()))
-            .collect(),
+            .map(|(id, p)| {
+                #[cfg(test)]
+                let prior = meter.owner_allocations.growth_requests();
+                let key = id.try_copy_with(&mut meter.owner_allocations);
+                #[cfg(test)]
+                record_retained_key_growth(2, prior, meter, &key);
+                Ok::<_, StoreError>((key?, p.clone()))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?,
         correspondences: state
             .correspondences
             .iter()

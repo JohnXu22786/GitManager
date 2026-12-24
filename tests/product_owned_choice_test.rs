@@ -1041,7 +1041,7 @@ fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
             value: "later".into()
         })));
     assert_eq!(e.adopt(&store, &first).unwrap(), after);
-    let (_backup, restored) = recover(&store);
+    let (backup, restored) = recover(&store);
     assert_eq!(
         engine(&restored)
             .check_current(&restored.load().unwrap())
@@ -1049,7 +1049,74 @@ fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
             .disposition,
         CheckDisposition::Ready
     );
+
+    // Both receipts came from actual DecisionEngine recording/adoption
+    // actions. They predate the committed layer's frozen basis, and the
+    // first receipt also predates the later real rehearsal's frozen basis.
+    let state = after.owned_scope().unwrap();
+    assert_eq!(state.rehearsals.len(), 2);
+    let early = state.rehearsals.values().find(|p| p.recorded_by == "record-one").unwrap();
+    let later = state.rehearsals.values().find(|p| p.recorded_by == "record-two").unwrap();
+    assert!(early.recorded_revision < later.recorded_revision);
+    assert!(early.recorded_revision <= later.manifest.basis.frozen.revision);
+    assert_eq!(state.compositions.len(), 1);
+    let committed_basis = &state.compositions.values().next().unwrap().basis.frozen;
+    assert!(later.recorded_revision <= committed_basis.revision);
+
+    let path = backup.path().join("restored");
+    let cold = || ProductStore::open(&path).unwrap();
+    let current_path = path.join("CURRENT");
+    let current_before = std::fs::read(&current_path).unwrap();
+    let pointer: serde_json::Value = serde_json::from_slice(&current_before).unwrap();
+    let object_path = path.join(format!("object-{}.json", pointer["object"].as_str().unwrap()));
+    let object_before = std::fs::read(&object_path).unwrap();
+    let mut baseline = product_alloc::AllocationContext::new();
+    let (loaded, [_, _, rehearsal_ordinal], baseline_refusal) =
+        observe_retained_key_growths_for_test(|| cold().load_with_owner_allocation_contexts(
+            &mut product_alloc::AllocationContext::new(),
+            &mut product_alloc::AllocationContext::new(), &mut baseline,
+        ));
+    assert_eq!(loaded.unwrap(), after);
+    assert_eq!(baseline_refusal, None);
+    let ordinal = rehearsal_ordinal.expect("real historical rehearsal key growth");
+    assert!(ordinal <= baseline.growth_requests());
+    let mut owner = product_alloc::AllocationContext::fail_nth_growth(
+        std::num::NonZeroUsize::new(ordinal).unwrap(), false,
+    );
+    let handle = cold();
+    let (refused, observed, marker) = observe_retained_key_growths_for_test(||
+        handle.load_with_owner_allocation_contexts(
+            &mut product_alloc::AllocationContext::new(),
+            &mut product_alloc::AllocationContext::new(), &mut owner,
+        ));
+    assert_eq!(observed[2], Some(ordinal));
+    assert_eq!(marker, Some((2, ordinal)), "injected refusal must originate at the historical rehearsal key");
+    let failure = match refused {
+        Err(product_store::StoreError::PointerCodec(
+            product_store::PointerCodecFailure::Allocation(failure)
+        )) => failure,
+        other => panic!("historical rehearsal key growth did not refuse: {other:?}"),
+    };
+    assert_eq!(failure.kind, product_alloc::AllocationFailureKind::Injected);
+    assert_eq!(failure.site, product_alloc::AllocationSite::String);
+    assert_eq!(failure.requested_bytes, Some(64));
+    assert_eq!(owner.first_failure(), Some(failure));
+    assert_eq!(owner.growth_requests(), ordinal);
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    assert_eq!(handle.load_with_owner_allocation_contexts(
+        &mut product_alloc::AllocationContext::new(),
+        &mut product_alloc::AllocationContext::new(), &mut owner,
+    ).unwrap(), after);
+    assert_eq!(owner.growth_requests(), ordinal + baseline.growth_requests());
+    assert_eq!(owner.first_failure(), Some(failure));
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    assert_eq!(cold().load().unwrap(), after);
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
 }
+
 #[test]
 fn wrong_durable_target_frame_scope_and_missing_operation_coverage_refuse() {
     let (_dir, store, a, b) = setup_operable();
