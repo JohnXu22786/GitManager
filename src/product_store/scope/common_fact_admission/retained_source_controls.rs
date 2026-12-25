@@ -373,6 +373,94 @@ fn historical_active_digest_copy_refusal_is_typed_and_cold_retry_is_exact() {
     eprintln!("HISTORICAL_ACTIVE_COPY ordinal={ordinal} owner_growths={}", baseline.growth_requests());
 }
 
+#[test]
+fn historical_producer_epoch_digest_copy_refusal_is_typed_and_cold_retry_is_exact() {
+    use crate::product_alloc::{AllocationContext, AllocationFailureKind, AllocationSite};
+    use crate::product_store::{PointerCodecFailure, StoreError};
+    use super::super::owned_persist::{
+        observe_historical_active_copy_for_test, observe_historical_epoch_copy_for_test,
+        reconstruct_persisted_history,
+    };
+    let (dir, store, a, b) = owned_fixture::setup_unrecorded_basis();
+    let prepared = owned_fixture::prepare_with_operation(&store, &a, &b, "initial-owned");
+    let choice = owned_fixture::policy_choice(&prepared);
+    let scenes = owned_fixture::action_scenes(&store, &prepared);
+    let change = owned_fixture::engine(&store)
+        .prepare_owned_choice(&store, prepared, choice, scenes, "initial-owned").unwrap();
+    let committed = owned_fixture::engine(&store).adopt(&store, &change).unwrap();
+    assert_eq!(committed.owned_scope().unwrap().compositions.len(), 1);
+
+    let path = dir.path().join("store");
+    let cold = || ProductStore::open(&path).unwrap();
+    let current_path = path.join("CURRENT");
+    let current_before = std::fs::read(&current_path).unwrap();
+    let pointer: serde_json::Value = serde_json::from_slice(&current_before).unwrap();
+    let object_path = path.join(format!("object-{}.json", pointer["object"].as_str().unwrap()));
+    let object_before = std::fs::read(&object_path).unwrap();
+    let mut baseline = AllocationContext::new();
+    let ((loaded, active, active_refusal), reached, baseline_refusal) =
+        observe_historical_epoch_copy_for_test(|| {
+            observe_historical_active_copy_for_test(|| {
+                cold().load_with_owner_allocation_contexts(
+                    &mut AllocationContext::new(), &mut AllocationContext::new(), &mut baseline,
+                )
+            })
+        });
+    assert_eq!(active_refusal, None);
+    assert_eq!(loaded.unwrap(), committed);
+    assert_eq!(baseline_refusal, None);
+    let ordinal = reached.expect("actual reconstructed producer epoch output digest copy");
+    assert!(ordinal > active.expect("actual earlier historical active-copy growth"));
+    assert!(ordinal <= baseline.growth_requests());
+
+    let mut owner = AllocationContext::fail_nth_growth(
+        std::num::NonZeroUsize::new(ordinal).unwrap(), false,
+    );
+    let handle = cold();
+    let (refused, observed, marker) = observe_historical_epoch_copy_for_test(|| {
+        handle.load_with_owner_allocation_contexts(
+            &mut AllocationContext::new(), &mut AllocationContext::new(), &mut owner,
+        )
+    });
+    assert_eq!(observed, Some(ordinal));
+    assert_eq!(marker, Some(ordinal), "actual historical producer epoch output digest copy refused");
+    let failure = match refused {
+        Err(StoreError::PointerCodec(PointerCodecFailure::Allocation(failure))) => failure,
+        other => panic!("historical producer epoch digest growth did not refuse: {other:?}"),
+    };
+    assert_eq!(failure.kind, AllocationFailureKind::Injected);
+    assert_eq!(failure.site, AllocationSite::String);
+    assert_eq!(failure.requested_bytes, Some(64));
+    assert_eq!(owner.growth_requests(), ordinal);
+    assert_eq!(owner.first_failure(), Some(failure));
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+
+    assert_eq!(handle.load_with_owner_allocation_contexts(
+        &mut AllocationContext::new(), &mut AllocationContext::new(), &mut owner,
+    ).unwrap(), committed);
+    assert_eq!(owner.growth_requests(), ordinal + baseline.growth_requests());
+    assert_eq!(owner.first_failure(), Some(failure));
+    let reopened = cold().load().unwrap();
+    assert_eq!(reopened, committed);
+    let registry = reconstruct_persisted_history(&reopened, &mut meter()).unwrap();
+    let scope = committed.owned_scope().unwrap();
+    assert_eq!(scope.adoptions.len(), 1);
+    assert_eq!(registry.epochs.len(), 1);
+    let adoption = &scope.adoptions[0];
+    let expected = &scope.compositions[&adoption.composition].output;
+    let epoch = &registry.epochs[0];
+    assert_eq!(&epoch.output, expected);
+    assert_eq!(&epoch.output, &reopened.active_revision);
+    assert_eq!(epoch.adoption_revision, adoption.revision);
+    assert!(registry.recipes.contains_key(expected));
+    assert!(registry.manifests.contains_key(expected));
+    assert!(registry.initializations.contains_key(expected));
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    eprintln!("HISTORICAL_EPOCH_COPY ordinal={ordinal} owner_growths={}", baseline.growth_requests());
+}
+
 fn region<'a>(source:&'a str,from:&str,to:&str)->&'a str {
     source.split_once(from).unwrap().1.split_once(to).unwrap().0
 }

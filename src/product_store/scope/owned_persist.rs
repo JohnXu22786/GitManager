@@ -1381,6 +1381,43 @@ fn record_historical_active_copy(prior: usize, meter: &ProofMeter,
     });
 }
 
+
+#[cfg(test)]
+thread_local! {
+    static HISTORICAL_EPOCH_COPY: std::cell::Cell<Option<(Option<usize>, Option<usize>)>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn observe_historical_epoch_copy_for_test<T>(
+    load: impl FnOnce() -> T,
+) -> (T, Option<usize>, Option<usize>) {
+    HISTORICAL_EPOCH_COPY.with(|probe| {
+        assert_eq!(probe.replace(Some((None, None))), None, "nested historical epoch copy probe");
+        let result = load();
+        let (reached, refused) = probe.replace(None).expect("armed historical epoch copy probe");
+        (result, reached, refused)
+    })
+}
+#[cfg(test)]
+fn record_historical_epoch_copy(prior: usize, meter: &ProofMeter,
+    result: &std::result::Result<Digest, crate::product_alloc::AllocationFailure>) {
+    if !meter.authenticated_reconstruction_cache() || meter.owner_allocations.growth_requests() == prior {
+        return;
+    }
+    HISTORICAL_EPOCH_COPY.with(|probe| {
+        if let Some((mut reached, mut refused)) = probe.get() {
+            let ordinal = meter.owner_allocations.growth_requests();
+            assert_eq!(ordinal, prior + 1, "fixed epoch digest copy has one actual growth");
+            if reached.is_none() { reached = Some(ordinal); }
+            if result.as_ref().err().is_some_and(|failure| failure.kind == crate::product_alloc::AllocationFailureKind::Injected) {
+                assert!(refused.is_none(), "multiple historical epoch-copy refusals");
+                refused = Some(ordinal);
+            }
+            probe.set(Some((reached, refused)));
+        }
+    });
+}
+
 fn retained_state(state: &OwnedScopeStateV2, revision: u64,
     meter: &mut ProofMeter) -> Result<OwnedScopeStateV2> {
     let adoptions = retained_rows(&state.adoptions, meter, |a| a.revision <= revision)?;
@@ -2622,7 +2659,14 @@ $($transition_slot)*
             .initializations
             .insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $init.clone());
         $result.epochs.push(OwnedProducerEpoch {
-            output: $manifest.output.clone(),
+            output: {
+                #[cfg(test)]
+                let prior = $meter.owner_allocations.growth_requests();
+                let output = $manifest.output.try_copy_with(&mut $meter.owner_allocations);
+                #[cfg(test)]
+                record_historical_epoch_copy(prior, $meter, &output);
+                output?
+            },
             adoption_revision: receipt.revision,
         });
     }
