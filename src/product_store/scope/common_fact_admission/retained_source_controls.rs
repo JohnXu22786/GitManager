@@ -158,6 +158,35 @@ fn original(snapshot:&ProjectSnapshot,candidate:&CapturedProgram,request:&OwnedP
     Ok((accepted,proof))
 }
 #[test]
+fn scalar_authentication_borrows_exact_source_and_preserves_stale_basis_error() {
+    let (a,b)=pair();
+    let (_dir,store)=setup(&a);
+    let snapshot=store.load().unwrap();
+    let current=store.root.read("CURRENT",16384).unwrap();
+    let original=request(&store,&a,&b);
+    let mut proof_meter=meter();
+    let before=proof_meter.left;
+    let baseline=super::super::owned_persist::admission_baseline(&snapshot,&mut proof_meter).unwrap();
+    assert!(matches!(baseline.source, std::borrow::Cow::Borrowed(source)
+        if std::ptr::eq(source,snapshot.program().unwrap())));
+    assert_eq!(proof_meter.left,before);
+    let valid=authenticate_inner(&snapshot,&b,&original,&mut meter(),false).unwrap();
+    assert_eq!(valid,super::super::common_fact_inventory::derive(&snapshot,&b,&original.inventory).unwrap());
+    for wrong_snapshot in [false,true] {
+        let mut changed=original.clone();
+        if wrong_snapshot {
+            changed.inventory.snapshot=canonical_digest(IdentityDomain::Data,&"wrong snapshot").unwrap();
+        } else {
+            changed.inventory.sources.before=canonical_digest(IdentityDomain::Source,&"wrong source").unwrap();
+        }
+        assert!(matches!(authenticate_inner(&snapshot,&b,&changed,&mut meter(),false),
+            Err(StoreError::Invalid(message)) if message=="Common fact inventory: stale authenticated snapshot/source basis"));
+    }
+    assert_eq!(store.load().unwrap(),snapshot);
+    assert_eq!(store.root.read("CURRENT",16384).unwrap(),current);
+}
+
+#[test]
 fn retained_source_layout_and_complete_positive_payment() {
     use std::mem::size_of;
     let widths=[size_of::<RetainedFinish>(),size_of::<super::super::common_fact_inventory::InventoryTail>(),

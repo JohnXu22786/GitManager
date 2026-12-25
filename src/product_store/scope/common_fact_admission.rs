@@ -438,7 +438,6 @@ macro_rules! authenticate_body {
     $candidate.validate()?;
     let authenticated_baseline = super::owned_persist::admission_baseline($snapshot, $meter)?;
     let $baseline = authenticated_baseline.source;
-    $baseline_out = Some($baseline.clone());
     $reuse_out = authenticated_baseline.capture_reuse;
     if !matches!($snapshot.scope,ScopeEnvelope::ScalarV1(ref s) if *s==ScopeState::default())
         && !matches!($snapshot.scope, ScopeEnvelope::OwnedV2(ref s) if !s.layers.is_empty() || !s.rehearsals.is_empty())
@@ -519,21 +518,27 @@ macro_rules! authenticate_body {
         }
     }
 
-    $tail
+    let result = $tail;
+    $baseline_out = Some($baseline);
+    result
     }};
 }
 
-fn authenticate_inner_with_baseline(
-    snapshot: &ProjectSnapshot,
+fn authenticate_inner_with_baseline<'s>(
+    snapshot: &'s ProjectSnapshot,
     candidate: &CapturedProgram,
     request: &OwnedPreviewRequest,
     meter: &mut ProofMeter,
     verify_snapshot: bool,
-) -> AdmissionResult<(CommonFactInventory, CapturedProgram, Option<super::owned_persist::OwnedCaptureReuse>)> {
+) -> AdmissionResult<(CommonFactInventory, std::borrow::Cow<'s, CapturedProgram>, Option<super::owned_persist::OwnedCaptureReuse>)> {
     let mut baseline_out = None;
     let mut reuse_out = None;
     let inventory = authenticate_body!(snapshot, candidate, request, meter, verify_snapshot, baseline, baseline_out, reuse_out,
-        super::common_fact_inventory::derive_pair(snapshot, &baseline, candidate, &request.inventory))?;
+        if matches!(&snapshot.scope, ScopeEnvelope::ScalarV1(state) if *state == ScopeState::default()) {
+            super::common_fact_inventory::derive(snapshot, candidate, &request.inventory)
+        } else {
+            super::common_fact_inventory::derive_pair(snapshot, &baseline, candidate, &request.inventory)
+        })?;
     Ok((inventory, baseline_out.ok_or_else(|| refuse("basis", "authenticated source baseline missing"))?, reuse_out))
 }
 fn authenticate_inner(
@@ -678,7 +683,7 @@ macro_rules! finish_admission_body {
     $meter.charge(1)?;
     Ok::<_, StoreError>(VerifiedOwnedPreviewPlan {
         snapshot: $snapshot.clone(),
-        baseline: $baseline.clone(),
+        baseline: (*$baseline).clone(),
         candidate: $candidate.clone(),
         request: $request.clone(),
         accepted: $accepted.copy_internal(),
@@ -1509,7 +1514,7 @@ impl<'s> SourceConsumer<'s, ProofMeter, PreparedRetainedCapture> for CaptureTail
 fn authenticate_retained<'s>(snapshot: &'s ProjectSnapshot, candidate: &'s CapturedProgram,
     request: &'s OwnedPreviewRequest, meter: &mut ProofMeter,
     finish: RetainedFinish<'s>, consume: CaptureTail<'s>,
-) -> AdmissionResult<(CapturedRetainedCapture, CapturedProgram)> {
+) -> AdmissionResult<(CapturedRetainedCapture, std::borrow::Cow<'s, CapturedProgram>)> {
     let verify_snapshot = false;
     let mut baseline_out = None;
     let mut reuse_out = None;

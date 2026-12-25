@@ -66,8 +66,8 @@ pub(super) struct OwnedCaptureReuse {
     pub projections: Vec<OwnedProjectionRecipe>,
     pub captured: BTreeMap<String, Values>,
 }
-pub(super) struct AuthenticatedAdmissionBaseline {
-    pub source: CapturedProgram,
+pub(super) struct AuthenticatedAdmissionBaseline<'s> {
+    pub source: std::borrow::Cow<'s, CapturedProgram>,
     pub capture_reuse: Option<OwnedCaptureReuse>,
 }
 
@@ -3167,10 +3167,10 @@ pub(super) fn validate(snapshot: &ProjectSnapshot) -> Result<()> {
 /// Return the last authenticated authoring source for ordinary continuation.
 /// The active OwnedV2 program is compiler output and contains protected
 /// metadata; it is never presented as fresh external-authored source.
-pub(super) fn admission_baseline(
-    snapshot: &ProjectSnapshot,
+pub(super) fn admission_baseline<'s>(
+    snapshot: &'s ProjectSnapshot,
     meter: &mut ProofMeter,
-) -> Result<AuthenticatedAdmissionBaseline> {
+) -> Result<AuthenticatedAdmissionBaseline<'s>> {
     if matches!(&snapshot.scope, ScopeEnvelope::OwnedV2(state) if !state.layers.is_empty()) {
         let registry = meter.predecessor(snapshot)?;
         let active = snapshot.program()?;
@@ -3198,11 +3198,21 @@ pub(super) fn admission_baseline(
                 captured: layer.inventory.captured.clone(),
             }))
         })()?;
-        Ok(AuthenticatedAdmissionBaseline { source: active.clone(), capture_reuse })
+        Ok(AuthenticatedAdmissionBaseline { source: std::borrow::Cow::Owned(active.clone()), capture_reuse })
     } else {
         let source = snapshot.program()?;
-        meter.charge(source.source_bytes.len() as u64)?;
-        Ok(AuthenticatedAdmissionBaseline { source: source.clone(), capture_reuse: None })
+        // The ordinary scalar baseline is the exact immutable snapshot source.
+        // Borrow it until the existing final proof takes ownership; do not buy
+        // or perform an intermediate full source clone. Other scope families
+        // retain their existing paid ownership path.
+        let source = if matches!(&snapshot.scope, ScopeEnvelope::ScalarV1(state) if *state == ScopeState::default()) {
+            meter.charge(0)?;
+            std::borrow::Cow::Borrowed(source)
+        } else {
+            meter.charge(source.source_bytes.len() as u64)?;
+            std::borrow::Cow::Owned(source.clone())
+        };
+        Ok(AuthenticatedAdmissionBaseline { source, capture_reuse: None })
     }
 }
 
