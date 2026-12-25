@@ -155,6 +155,45 @@ impl<'a> ProjectionValidation<'a> {
     }
 }
 
+// Frozen test oracle from 1a416d90: the real pre-synthetic source checks.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct FrozenPreSyntheticProjectionValidation<'a> {
+    sources: Vec<&'a CapturedProgram>,
+    types: std::collections::BTreeSet<Vec<u8>>,
+    bytes: usize,
+    #[cfg(test)]
+    source_checks: usize,
+    #[cfg(test)]
+    type_checks: usize,
+}
+#[cfg(test)]
+impl<'a> FrozenPreSyntheticProjectionValidation<'a> {
+    fn source(&mut self, program: &'a CapturedProgram) -> Result<Option<usize>> {
+        if let Some(index) = self
+            .sources
+            .iter()
+            .position(|prior| std::ptr::eq(*prior, program) || *prior == program)
+        {
+            return Ok(Some(index));
+        }
+        #[cfg(test)]
+        {
+            self.source_checks += 1;
+        }
+        program.validate()?;
+        if self.sources.len() == MAX_ITEMS {
+            return Ok(None);
+        }
+        self.sources.push(program);
+        Ok(Some(self.sources.len() - 1))
+    }
+    #[cfg(test)]
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (self.source_checks, self.type_checks)
+    }
+}
+
 fn invalid(message: &str) -> AdapterError {
     AdapterError::Invalid(ContractError(message.into()))
 }
@@ -1246,6 +1285,104 @@ impl LocalRuntime {
             facts,
         )
         .map(|(value, _)| value)
+    }
+    // Independent historical test path: real cloned app and synthetic Assert,
+    // not the current optimized static validator or an artificial count.
+    #[cfg(test)]
+    pub(crate) fn evaluate_record_projection_frozen_pre_synthetic_for_test<'a>(
+        &self,
+        checks: &mut FrozenPreSyntheticProjectionValidation<'a>,
+        limits: RuntimeLimits,
+        program: &'a CapturedProgram,
+        data: &DataSnapshot,
+        row: &RecordRef,
+        binding: &str,
+        expression: &Expr,
+        expected: &Type,
+        day: i32,
+    ) -> Result<DataValue> {
+        let source = checks.source(program)?;
+        data.validate()?;
+        self.evaluate_projection_frozen_pre_synthetic_inner(
+            program, data, row, binding, expression, expected, day, limits, checks, source,
+        )
+    }
+    #[cfg(test)]
+    fn evaluate_projection_frozen_pre_synthetic_inner(
+        &self,
+        program: &CapturedProgram,
+        data: &DataSnapshot,
+        row: &RecordRef,
+        binding: &str,
+        expression: &Expr,
+        expected: &Type,
+        day: i32,
+        limits: RuntimeLimits,
+        checks: &mut FrozenPreSyntheticProjectionValidation<'_>,
+        source: Option<usize>,
+    ) -> Result<DataValue> {
+        validate_day(day)?;
+        limits.validate()?;
+        if data.project_id != program.binding.project_id || !valid_id(binding) {
+            return Err(invalid("projection project or binding mismatch"));
+        }
+        let value = DataValue::Reference {
+            entity: row.entity.clone(),
+            record: row.record.clone(),
+        };
+        eval::record(data, &value)?;
+        let key = source
+            .map(|source| {
+                canonical_bytes(&(source, &row.entity, binding, expression, expected, &limits))
+            })
+            .transpose()?;
+        let cached = key.as_ref().is_some_and(|key| checks.types.contains(key));
+        if !cached {
+            #[cfg(test)]
+            {
+                checks.type_checks += 1;
+            }
+            let mut app = program.program.clone();
+            let mut id = "gm_scope_projection".to_owned();
+            while app.actions.iter().any(|a| a.id == id) {
+                id.push('_');
+            }
+            app.actions.push(ActionDefinition {
+                id,
+                label: "Host projection type check".into(),
+                parameters: BTreeMap::from([(binding.to_owned(), Type::reference(&row.entity))]),
+                guards: vec![],
+                ensures: vec![],
+                steps: vec![Statement::Assert {
+                    condition: Expr::Equal {
+                        left: Box::new(expression.clone()),
+                        right: Box::new(expression.clone()),
+                    },
+                    message: "Projection type check".into(),
+                }],
+            });
+            app.validate()?;
+        }
+        let session = SessionState::initial(&program.program)?;
+        let mut meter = Meter::new(limits.clone(), limits.fuel, self.cancelled.clone());
+        let env = Env::from([(binding.to_owned(), (Type::reference(&row.entity), value))]);
+        let mut evaluator = Eval::legacy(&program.program, data, &session, day, &mut meter);
+        if evaluator.typ(expression, &env)? != *expected {
+            return Err(invalid("projection result type mismatch"));
+        }
+        let result = evaluator.eval(expression, &env)?;
+        validate_value(&result, expected, 0)?;
+        if !cached {
+            if let Some(key) = key {
+                // Saturation only disables reuse. It never changes which valid
+                // projection can execute or relaxes the original AST budgets.
+                if checks.types.len() < MAX_ITEMS && key.len() <= MAX_WIRE_BYTES - checks.bytes {
+                    checks.bytes += key.len();
+                    checks.types.insert(key);
+                }
+            }
+        }
+        Ok(result)
     }
     fn evaluate_projection_inner(
         &self,

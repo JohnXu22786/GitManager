@@ -279,7 +279,7 @@ fn frozen_capture_frame_before_row_batch(
 ) -> AdmissionResult<BTreeMap<String, Values>> {
     let mut captured = BTreeMap::new();
     let runtime = LocalRuntime::with_cancellation(meter.cancelled());
-    let mut checks = ProjectionValidation::default();
+    let mut checks = crate::product_runtime::FrozenPreSyntheticProjectionValidation::default();
     for row in data
         .records
         .iter()
@@ -290,7 +290,7 @@ fn frozen_capture_frame_before_row_batch(
             entity: row.entity.clone(),
             record: row.id.clone(),
         };
-        let completed = runtime.evaluate_record_projection_with(
+        let completed = runtime.evaluate_record_projection_frozen_pre_synthetic_for_test(
             &mut checks,
             meter.runtime()?,
             baseline,
@@ -313,7 +313,7 @@ fn frozen_capture_frame_before_row_batch(
         let mut values = Values::new();
         for projection in projections {
             let value = if let Some(expr) = &projection.baseline {
-                runtime.evaluate_record_projection_with(
+                runtime.evaluate_record_projection_frozen_pre_synthetic_for_test(
                     &mut checks,
                     meter.runtime()?,
                     baseline,
