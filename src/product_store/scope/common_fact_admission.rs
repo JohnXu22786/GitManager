@@ -430,13 +430,13 @@ pub(super) fn request_identity(request: &OwnedPreviewRequest) -> AdmissionResult
     )?)
 }
 macro_rules! authenticate_body {
-    ($snapshot:ident, $candidate:ident, $request:ident, $meter:ident, $verify_snapshot:ident, $baseline:ident, $baseline_out:ident, $reuse_out:ident, $tail:expr) => {{
+    ($snapshot:ident, $candidate:ident, $request:ident, $meter:ident, $verify_snapshot:ident, $baseline:ident, $baseline_out:ident, $reuse_out:ident, $historical:expr, $tail:expr) => {{
     $meter.charge(($candidate.source_bytes.len() + $snapshot.program()?.source_bytes.len()) as u64)?;
     if $verify_snapshot {
         $snapshot.validate()?;
     }
     $candidate.validate()?;
-    let authenticated_baseline = super::owned_persist::admission_baseline($snapshot, $meter)?;
+    let authenticated_baseline = super::owned_persist::admission_baseline_for::<{ $historical }>($snapshot, $meter)?;
     let $baseline = authenticated_baseline.source;
     $reuse_out = authenticated_baseline.capture_reuse;
     if !matches!($snapshot.scope,ScopeEnvelope::ScalarV1(ref s) if *s==ScopeState::default())
@@ -533,7 +533,7 @@ fn authenticate_inner_with_baseline<'s>(
 ) -> AdmissionResult<(CommonFactInventory, std::borrow::Cow<'s, CapturedProgram>, Option<super::owned_persist::OwnedCaptureReuse>)> {
     let mut baseline_out = None;
     let mut reuse_out = None;
-    let inventory = authenticate_body!(snapshot, candidate, request, meter, verify_snapshot, baseline, baseline_out, reuse_out,
+    let inventory = authenticate_body!(snapshot, candidate, request, meter, verify_snapshot, baseline, baseline_out, reuse_out, false,
         if matches!(&snapshot.scope, ScopeEnvelope::ScalarV1(state) if *state == ScopeState::default()) {
             super::common_fact_inventory::derive(snapshot, candidate, &request.inventory)
         } else {
@@ -700,12 +700,35 @@ pub(super) fn reconstruct_and_derive_retained(
     lifecycle: &OwnedLifecycleV2,
     meter: &mut ProofMeter,
 ) -> AdmissionResult<(super::owned_lifecycle::AcceptedPreviewLifecycle, VerifiedOwnedPreviewPlan)> {
+    reconstruct_and_derive_retained_for::<false>(snapshot, candidate, request, lifecycle, meter)
+}
+
+/// Persisted recipe reconstruction alone retains the historical owned source
+/// materialization and its actual source debit. The direct scalar admission
+/// route remains borrowed; both paths use the same validation and guard order.
+pub(super) fn reconstruct_and_derive_historical_retained(
+    snapshot: &ProjectSnapshot,
+    candidate: &CapturedProgram,
+    request: &OwnedPreviewRequest,
+    lifecycle: &OwnedLifecycleV2,
+    meter: &mut ProofMeter,
+) -> AdmissionResult<(super::owned_lifecycle::AcceptedPreviewLifecycle, VerifiedOwnedPreviewPlan)> {
+    reconstruct_and_derive_retained_for::<true>(snapshot, candidate, request, lifecycle, meter)
+}
+
+fn reconstruct_and_derive_retained_for<const HISTORICAL: bool>(
+    snapshot: &ProjectSnapshot,
+    candidate: &CapturedProgram,
+    request: &OwnedPreviewRequest,
+    lifecycle: &OwnedLifecycleV2,
+    meter: &mut ProofMeter,
+) -> AdmissionResult<(super::owned_lifecycle::AcceptedPreviewLifecycle, VerifiedOwnedPreviewPlan)> {
     let accepted = super::owned_lifecycle::AcceptedPreviewLifecycle::reconstruct(
         snapshot, candidate, request, lifecycle, meter,
     )?;
     meter.charge(RETAINED_SOURCE_HANDOFF_G)?;
     let (CapturedRetainedCapture { inventory, certificates, projections, comparison, captured }, baseline_source) =
-        authenticate_retained(snapshot, candidate, request, meter,
+        authenticate_retained::<HISTORICAL>(snapshot, candidate, request, meter,
             RetainedFinish { snapshot, candidate, request, accepted: &accepted, lifecycle },
             CaptureTail { snapshot, request })?;
     let proof = finish_admission_body!(snapshot, baseline_source, candidate, request, accepted, meter, inventory,
@@ -1511,14 +1534,14 @@ impl<'s> SourceConsumer<'s, ProofMeter, PreparedRetainedCapture> for CaptureTail
         Ok(CapturedRetainedCapture { inventory, certificates, projections, comparison, captured })
     }
 }
-fn authenticate_retained<'s>(snapshot: &'s ProjectSnapshot, candidate: &'s CapturedProgram,
+fn authenticate_retained<'s, const HISTORICAL: bool>(snapshot: &'s ProjectSnapshot, candidate: &'s CapturedProgram,
     request: &'s OwnedPreviewRequest, meter: &mut ProofMeter,
     finish: RetainedFinish<'s>, consume: CaptureTail<'s>,
 ) -> AdmissionResult<(CapturedRetainedCapture, std::borrow::Cow<'s, CapturedProgram>)> {
     let verify_snapshot = false;
     let mut baseline_out = None;
     let mut reuse_out = None;
-    let captured = authenticate_body!(snapshot, candidate, request, meter, verify_snapshot, baseline, baseline_out, reuse_out,
+    let captured = authenticate_body!(snapshot, candidate, request, meter, verify_snapshot, baseline, baseline_out, reuse_out, HISTORICAL,
         super::common_fact_inventory::derive_retained(snapshot, &baseline, candidate, &request.inventory, meter, finish, consume, reuse_out.as_ref()))?;
     let baseline = baseline_out.ok_or_else(|| refuse("basis", "authenticated retained source baseline missing"))?;
     Ok((captured, baseline))

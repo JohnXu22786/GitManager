@@ -1735,7 +1735,7 @@ fn reconstruct_recipe(
             ));
         }
     }
-    let (_accepted, proof) = common_fact_admission::reconstruct_and_derive_retained(
+    let (_accepted, proof) = common_fact_admission::reconstruct_and_derive_historical_retained(
         &basis,
         candidate,
         &layer.request,
@@ -3171,6 +3171,16 @@ pub(super) fn admission_baseline<'s>(
     snapshot: &'s ProjectSnapshot,
     meter: &mut ProofMeter,
 ) -> Result<AuthenticatedAdmissionBaseline<'s>> {
+    admission_baseline_for::<false>(snapshot, meter)
+}
+
+/// Historical recipe replay owns a detached source for the original paid
+/// resolver/capture path. The compile-time discriminator is supplied only
+/// by that closed caller, not by a meter flag or externally supplied value.
+pub(super) fn admission_baseline_for<'s, const HISTORICAL: bool>(
+    snapshot: &'s ProjectSnapshot,
+    meter: &mut ProofMeter,
+) -> Result<AuthenticatedAdmissionBaseline<'s>> {
     if matches!(&snapshot.scope, ScopeEnvelope::OwnedV2(state) if !state.layers.is_empty()) {
         let registry = meter.predecessor(snapshot)?;
         let active = snapshot.program()?;
@@ -3205,7 +3215,8 @@ pub(super) fn admission_baseline<'s>(
         // Borrow it until the existing final proof takes ownership; do not buy
         // or perform an intermediate full source clone. Other scope families
         // retain their existing paid ownership path.
-        let source = if matches!(&snapshot.scope, ScopeEnvelope::ScalarV1(state) if *state == ScopeState::default()) {
+        let scalar = matches!(&snapshot.scope, ScopeEnvelope::ScalarV1(state) if *state == ScopeState::default());
+        let source = if !HISTORICAL && scalar {
             meter.charge(0)?;
             std::borrow::Cow::Borrowed(source)
         } else {

@@ -170,6 +170,11 @@ fn scalar_authentication_borrows_exact_source_and_preserves_stale_basis_error() 
     assert!(matches!(baseline.source, std::borrow::Cow::Borrowed(source)
         if std::ptr::eq(source,snapshot.program().unwrap())));
     assert_eq!(proof_meter.left,before);
+    let mut historical_meter=meter();
+    let historical_before=historical_meter.left;
+    let historical=super::super::owned_persist::admission_baseline_for::<true>(&snapshot,&mut historical_meter).unwrap();
+    assert!(matches!(historical.source,std::borrow::Cow::Owned(ref source) if source==snapshot.program().unwrap()));
+    assert_eq!(historical_before-historical_meter.left,snapshot.program().unwrap().source_bytes.len() as u64);
     let valid=authenticate_inner(&snapshot,&b,&original,&mut meter(),false).unwrap();
     assert_eq!(valid,super::super::common_fact_inventory::derive(&snapshot,&b,&original.inventory).unwrap());
     for wrong_snapshot in [false,true] {
