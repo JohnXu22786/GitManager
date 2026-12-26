@@ -1418,6 +1418,43 @@ fn record_historical_epoch_copy(prior: usize, meter: &ProofMeter,
     });
 }
 
+
+#[cfg(test)]
+thread_local! {
+    static HISTORICAL_OPERATION_REQUEST_COPY: std::cell::Cell<Option<(Option<usize>, Option<usize>)>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn observe_historical_operation_request_copy_for_test<T>(
+    load: impl FnOnce() -> T,
+) -> (T, Option<usize>, Option<usize>) {
+    HISTORICAL_OPERATION_REQUEST_COPY.with(|probe| {
+        assert_eq!(probe.replace(Some((None, None))), None, "nested historical operation request copy probe");
+        let result = load();
+        let (reached, refused) = probe.replace(None).expect("armed historical operation request copy probe");
+        (result, reached, refused)
+    })
+}
+#[cfg(test)]
+fn record_historical_operation_request_copy(prior: usize, meter: &ProofMeter,
+    result: &std::result::Result<Digest, crate::product_alloc::AllocationFailure>) {
+    if !meter.authenticated_reconstruction_cache() || meter.owner_allocations.growth_requests() == prior {
+        return;
+    }
+    HISTORICAL_OPERATION_REQUEST_COPY.with(|probe| {
+        if let Some((mut reached, mut refused)) = probe.get() {
+            let ordinal = meter.owner_allocations.growth_requests();
+            assert_eq!(ordinal, prior + 1, "fixed operation request digest copy has one actual growth");
+            if reached.is_none() { reached = Some(ordinal); }
+            if result.as_ref().err().is_some_and(|failure| failure.kind == crate::product_alloc::AllocationFailureKind::Injected) {
+                assert!(refused.is_none(), "multiple historical operation request-copy refusals");
+                refused = Some(ordinal);
+            }
+            probe.set(Some((reached, refused)));
+        }
+    });
+}
+
 fn retained_state(state: &OwnedScopeStateV2, revision: u64,
     meter: &mut ProofMeter) -> Result<OwnedScopeStateV2> {
     let adoptions = retained_rows(&state.adoptions, meter, |a| a.revision <= revision)?;
@@ -1591,8 +1628,23 @@ fn historical_basis(
             .operations
             .iter()
             .filter(|(_, r)| r.revision <= frozen.revision)
-            .map(|(id, r)| (id.clone(), r.clone()))
-            .collect(),
+            .map(|(id, r)| -> Result<_> {
+                Ok((id.clone(), crate::product_store::OperationReceipt {
+                    operation: r.operation.clone(),
+                    request: {
+                        #[cfg(test)]
+                        let prior = meter.owner_allocations.growth_requests();
+                        let request = r.request.try_copy_with(&mut meter.owner_allocations);
+                        #[cfg(test)]
+                        record_historical_operation_request_copy(prior, meter, &request);
+                        request?
+                    },
+                    revision: r.revision,
+                    trace_digest: r.trace_digest.as_ref()
+                        .map(|digest| digest.try_copy_with(&mut meter.owner_allocations)).transpose()?,
+                }))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?,
         artifacts: basis.artifacts.clone(),
         scope,
     };
