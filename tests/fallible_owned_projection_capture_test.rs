@@ -359,12 +359,15 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     // this recovered two-layer registry.
     let mut owner_context = product_alloc::AllocationContext::new();
     let mut owner_baseline_history = product_alloc::AllocationContext::new();
-    let (baseline_owned, [composition_ordinal, layer_ordinal, _], baseline_refusal) = observe_retained_key_growths_for_test(|| {
-        cold().load_with_owner_allocation_contexts(
-            &mut owner_baseline_history, &mut product_alloc::AllocationContext::new(),
-            &mut owner_context,
-        )
-    });
+    let ((baseline_owned, [composition_ordinal, layer_ordinal, _], baseline_refusal),
+        [composition_vec_ordinal, composition_digest_ordinal], composition_refused) =
+        observe_historical_composition_layers_for_test(|| observe_retained_key_growths_for_test(|| {
+            cold().load_with_owner_allocation_contexts(
+                &mut owner_baseline_history, &mut product_alloc::AllocationContext::new(),
+                &mut owner_context,
+            )
+        }));
+    assert_eq!(composition_refused, None);
     assert_eq!(baseline_owned.unwrap(), committed);
     assert_eq!(baseline_refusal, None);
     let composition_ordinal = composition_ordinal.expect("real historical composition key growth");
@@ -374,17 +377,56 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     let owner_growths = owner_context.growth_requests();
     assert!(owner_growths > 0, "cold rebuild must copy registry digest keys");
     assert!(layer_ordinal <= owner_growths);
+    let composition_vec_ordinal = composition_vec_ordinal.expect("actual historical composition layers vector");
+    let composition_digest_ordinal = composition_digest_ordinal.expect("actual historical composition layer digest");
+    assert!(composition_vec_ordinal <= cold_growths);
+    assert!(composition_ordinal < composition_digest_ordinal && composition_digest_ordinal < layer_ordinal);
+    // The genuine second adoption freezes the first one-layer manifest.
+    let retained_manifest = committed.owned_scope().unwrap().compositions.values()
+        .find(|manifest| manifest.layers.len() == 1).expect("first genuine manifest");
+    let mut vec_owner = product_alloc::AllocationContext::fail_nth_growth(
+        std::num::NonZeroUsize::new(composition_vec_ordinal).unwrap(), false);
+    let handle = cold();
+    let (refused, observed, marker) = observe_historical_composition_layers_for_test(|| {
+        handle.load_with_allocation_context(&mut vec_owner)
+    });
+    assert_eq!(observed[0], Some(composition_vec_ordinal));
+    assert_eq!(marker, Some((0, composition_vec_ordinal)));
+    let vec_failure = match refused {
+        Err(product_store::StoreError::PointerCodec(product_store::PointerCodecFailure::Allocation(failure))) => failure,
+        other => panic!("historical composition layers Vec did not refuse: {other:?}"),
+    };
+    assert_eq!(vec_failure.kind, product_alloc::AllocationFailureKind::Injected);
+    assert_eq!(vec_failure.site, product_alloc::AllocationSite::Vector);
+    assert_eq!(vec_failure.requested_bytes, Some(retained_manifest.layers.len() * std::mem::size_of::<Digest>()));
+    assert_eq!(vec_owner.growth_requests(), composition_vec_ordinal);
+    assert_eq!(vec_owner.first_failure(), Some(vec_failure));
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    assert_eq!(handle.load_with_allocation_context(&mut vec_owner).unwrap(), committed);
+    assert_eq!(vec_owner.growth_requests(), composition_vec_ordinal + cold_growths);
+    assert_eq!(vec_owner.first_failure(), Some(vec_failure));
+    assert_eq!(cold().load().unwrap(), committed);
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    eprintln!("HISTORICAL_COMPOSITION_LAYERS vec_ordinal={composition_vec_ordinal} history_growths={cold_growths} digest_ordinal={composition_digest_ordinal} owner_growths={owner_growths}");
     for nth in 1..=owner_growths {
         let mut owner = product_alloc::AllocationContext::fail_nth_growth(
             std::num::NonZeroUsize::new(nth).unwrap(), false,
         );
         let handle = cold();
-        let (load_result, observed, refused) = observe_retained_key_growths_for_test(|| {
-            handle.load_with_owner_allocation_contexts(
-                &mut product_alloc::AllocationContext::new(),
-                &mut product_alloc::AllocationContext::new(), &mut owner,
-            )
-        });
+        let ((load_result, observed, refused), composition_observed, composition_marker) =
+            observe_historical_composition_layers_for_test(|| observe_retained_key_growths_for_test(|| {
+                handle.load_with_owner_allocation_contexts(
+                    &mut product_alloc::AllocationContext::new(),
+                    &mut product_alloc::AllocationContext::new(), &mut owner,
+                )
+            }));
+        if nth == composition_digest_ordinal {
+            assert_eq!(composition_observed[1], Some(nth));
+            assert_eq!(composition_marker, Some((1, nth)),
+                "injected refusal must originate at the historical composition layer digest copy");
+        }
         if nth == composition_ordinal {
             assert_eq!(&observed[..2], &[Some(composition_ordinal), None],
                 "must reach actual first historical composition key");

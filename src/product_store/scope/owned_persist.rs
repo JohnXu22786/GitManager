@@ -1455,6 +1455,43 @@ fn record_historical_operation_request_copy(prior: usize, meter: &ProofMeter,
     });
 }
 
+
+#[cfg(test)]
+thread_local! {
+    // Separate slots refer to the live history Vec and fixed digest cursors.
+    static HISTORICAL_COMPOSITION_LAYER_GROWTH: std::cell::Cell<Option<([Option<usize>; 2], Option<(usize, usize)>)>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn observe_historical_composition_layers_for_test<T>(
+    load: impl FnOnce() -> T,
+) -> (T, [Option<usize>; 2], Option<(usize, usize)>) {
+    HISTORICAL_COMPOSITION_LAYER_GROWTH.with(|probe| {
+        assert_eq!(probe.replace(Some(([None; 2], None))), None, "nested historical composition layers probe");
+        let result = load();
+        let (reached, refused) = probe.replace(None).expect("armed historical composition layers probe");
+        (result, reached, refused)
+    })
+}
+#[cfg(test)]
+fn record_historical_composition_layer_growth<T>(slot: usize, prior: usize, meter: &ProofMeter,
+    result: &std::result::Result<T, crate::product_alloc::AllocationFailure>) {
+    let ordinal = if slot == 0 { meter.history_allocations.growth_requests() }
+        else { meter.owner_allocations.growth_requests() };
+    if !meter.authenticated_reconstruction_cache() || ordinal == prior { return; }
+    HISTORICAL_COMPOSITION_LAYER_GROWTH.with(|probe| {
+        if let Some((mut reached, mut refused)) = probe.get() {
+            assert_eq!(ordinal, prior + 1, "one actual composition layers allocation");
+            if reached[slot].is_none() { reached[slot] = Some(ordinal); }
+            if result.as_ref().err().is_some_and(|failure| failure.kind == crate::product_alloc::AllocationFailureKind::Injected) {
+                assert!(refused.is_none(), "multiple historical composition layers refusals");
+                refused = Some((slot, ordinal));
+            }
+            probe.set(Some((reached, refused)));
+        }
+    });
+}
+
 fn retained_state(state: &OwnedScopeStateV2, revision: u64,
     meter: &mut ProofMeter) -> Result<OwnedScopeStateV2> {
     let adoptions = retained_rows(&state.adoptions, meter, |a| a.revision <= revision)?;
@@ -1468,7 +1505,39 @@ fn retained_state(state: &OwnedScopeStateV2, revision: u64,
             let key = id.try_copy_with(&mut meter.owner_allocations);
             #[cfg(test)]
             record_retained_key_growth(0, prior, meter, &key);
-            Ok::<_, StoreError>((key?, v.clone()))
+            Ok::<_, StoreError>((key?, OwnedCompositionV2 {
+                version: v.version,
+                lowering: v.lowering,
+                basis: v.basis.clone(),
+                transition: v.transition.clone(),
+                business: v.business.clone(),
+                layers: {
+                    let mut layers = Vec::new();
+                    #[cfg(test)]
+                    let prior = meter.history_allocations.growth_requests();
+                    let reserve = crate::product_alloc::try_reserve(&mut layers, v.layers.len(),
+                        &mut meter.history_allocations, crate::product_alloc::AllocationSite::Vector);
+                    #[cfg(test)]
+                    record_historical_composition_layer_growth(0, prior, meter, &reserve);
+                    reserve?;
+                    for layer in &v.layers {
+                        #[cfg(test)]
+                        let prior = meter.owner_allocations.growth_requests();
+                        let digest = layer.try_copy_with(&mut meter.owner_allocations);
+                        #[cfg(test)]
+                        record_historical_composition_layer_growth(1, prior, meter, &digest);
+                        layers.push(digest?);
+                    }
+                    layers
+                },
+                active: v.active.clone(),
+                previous: v.previous.clone(),
+                operation: v.operation.clone(),
+                runtime: v.runtime.clone(),
+                driver: v.driver.clone(),
+                output: v.output.clone(),
+                correspondences: v.correspondences.clone(),
+            }))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     let layers: BTreeMap<_, _> = state
