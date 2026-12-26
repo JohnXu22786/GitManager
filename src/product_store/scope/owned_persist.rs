@@ -1492,6 +1492,77 @@ fn record_historical_composition_layer_growth<T>(slot: usize, prior: usize, mete
     });
 }
 
+
+enum RetainedBasisCopySite { Composition, Layer }
+#[cfg(test)]
+thread_local! {
+    // Composition Vec/Digest, then layer Vec/Digest: independent actual
+    // allocation ordinals in the history and fixed digest cursors.
+    static HISTORICAL_BASIS_SOURCE_GROWTH: std::cell::Cell<Option<([Option<usize>; 4], Option<(usize, usize)>)>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn observe_historical_basis_sources_for_test<T>(
+    load: impl FnOnce() -> T,
+) -> (T, [Option<usize>; 4], Option<(usize, usize)>) {
+    HISTORICAL_BASIS_SOURCE_GROWTH.with(|probe| {
+        assert_eq!(probe.replace(Some(([None; 4], None))), None, "nested historical basis sources probe");
+        let result = load();
+        let (reached, refused) = probe.replace(None).expect("armed historical basis sources probe");
+        (result, reached, refused)
+    })
+}
+#[cfg(test)]
+fn record_historical_basis_source_growth<T>(slot: usize, prior: usize, meter: &ProofMeter,
+    result: &std::result::Result<T, crate::product_alloc::AllocationFailure>) {
+    let ordinal = if slot % 2 == 0 { meter.history_allocations.growth_requests() }
+        else { meter.owner_allocations.growth_requests() };
+    if !meter.authenticated_reconstruction_cache() || ordinal == prior { return; }
+    HISTORICAL_BASIS_SOURCE_GROWTH.with(|probe| {
+        if let Some((mut reached, mut refused)) = probe.get() {
+            assert_eq!(ordinal, prior + 1, "one actual historical basis source ownership growth");
+            if reached[slot].is_none() { reached[slot] = Some(ordinal); }
+            if result.as_ref().err().is_some_and(|failure| failure.kind == crate::product_alloc::AllocationFailureKind::Injected) {
+                assert!(refused.is_none(), "multiple historical basis source refusals");
+                refused = Some((slot, ordinal));
+            }
+            probe.set(Some((reached, refused)));
+        }
+    });
+}
+
+fn retained_basis_sources_copy(basis: &OwnedBasisV2, meter: &mut ProofMeter,
+    _site: RetainedBasisCopySite) -> Result<OwnedBasisV2> {
+    #[cfg(test)]
+    let slot = match _site { RetainedBasisCopySite::Composition => 0, RetainedBasisCopySite::Layer => 2 };
+    Ok(OwnedBasisV2 {
+        container_format: basis.container_format,
+        family: basis.family.clone(),
+        frozen: basis.frozen.clone(),
+        sources: {
+            let mut sources = Vec::new();
+            #[cfg(test)]
+            let prior = meter.history_allocations.growth_requests();
+            let reserve = crate::product_alloc::try_reserve(&mut sources, basis.sources.len(),
+                &mut meter.history_allocations, crate::product_alloc::AllocationSite::Vector);
+            #[cfg(test)]
+            record_historical_basis_source_growth(slot, prior, meter, &reserve);
+            reserve?;
+            for source in &basis.sources {
+                #[cfg(test)]
+                let prior = meter.owner_allocations.growth_requests();
+                let digest = source.try_copy_with(&mut meter.owner_allocations);
+                #[cfg(test)]
+                record_historical_basis_source_growth(slot + 1, prior, meter, &digest);
+                sources.push(digest?);
+            }
+            sources
+        },
+        graph: basis.graph.clone(),
+        artifacts: basis.artifacts.clone(),
+    })
+}
+
 fn retained_state(state: &OwnedScopeStateV2, revision: u64,
     meter: &mut ProofMeter) -> Result<OwnedScopeStateV2> {
     let adoptions = retained_rows(&state.adoptions, meter, |a| a.revision <= revision)?;
@@ -1508,7 +1579,7 @@ fn retained_state(state: &OwnedScopeStateV2, revision: u64,
             Ok::<_, StoreError>((key?, OwnedCompositionV2 {
                 version: v.version,
                 lowering: v.lowering,
-                basis: v.basis.clone(),
+                basis: retained_basis_sources_copy(&v.basis, meter, RetainedBasisCopySite::Composition)?,
                 transition: v.transition.clone(),
                 business: v.business.clone(),
                 layers: {
@@ -1550,7 +1621,16 @@ fn retained_state(state: &OwnedScopeStateV2, revision: u64,
             let key = id.try_copy_with(&mut meter.owner_allocations);
             #[cfg(test)]
             record_retained_key_growth(1, prior, meter, &key);
-            Ok::<_, StoreError>((key?, v.clone()))
+            Ok::<_, StoreError>((key?, OwnedLayerV2 {
+                version: v.version,
+                lowering: v.lowering,
+                operation: v.operation.clone(),
+                basis: retained_basis_sources_copy(&v.basis, meter, RetainedBasisCopySite::Layer)?,
+                candidate: v.candidate.clone(),
+                request: v.request.clone(),
+                lifecycle: v.lifecycle.clone(),
+                inventory: v.inventory.clone(),
+            }))
         })
         .collect::<Result<BTreeMap<_, _>>>()?;
     Ok(OwnedScopeStateV2 {

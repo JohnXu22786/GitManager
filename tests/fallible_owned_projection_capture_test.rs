@@ -359,14 +359,16 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     // this recovered two-layer registry.
     let mut owner_context = product_alloc::AllocationContext::new();
     let mut owner_baseline_history = product_alloc::AllocationContext::new();
-    let ((baseline_owned, [composition_ordinal, layer_ordinal, _], baseline_refusal),
-        [composition_vec_ordinal, composition_digest_ordinal], composition_refused) =
-        observe_historical_composition_layers_for_test(|| observe_retained_key_growths_for_test(|| {
+    let (((baseline_owned, [composition_ordinal, layer_ordinal, _], baseline_refusal),
+        [composition_vec_ordinal, composition_digest_ordinal], composition_refused),
+        basis_ordinals, basis_refused) =
+        observe_historical_basis_sources_for_test(|| observe_historical_composition_layers_for_test(|| observe_retained_key_growths_for_test(|| {
             cold().load_with_owner_allocation_contexts(
                 &mut owner_baseline_history, &mut product_alloc::AllocationContext::new(),
                 &mut owner_context,
             )
-        }));
+        })));
+    assert_eq!(basis_refused, None);
     assert_eq!(composition_refused, None);
     assert_eq!(baseline_owned.unwrap(), committed);
     assert_eq!(baseline_refusal, None);
@@ -410,18 +412,72 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
     assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
     eprintln!("HISTORICAL_COMPOSITION_LAYERS vec_ordinal={composition_vec_ordinal} history_growths={cold_growths} digest_ordinal={composition_digest_ordinal} owner_growths={owner_growths}");
+    let [composition_basis_vec, composition_basis_digest, layer_basis_vec, layer_basis_digest] =
+        basis_ordinals.map(|ordinal| ordinal.expect("actual retained basis source allocation"));
+    assert!(composition_basis_vec < composition_vec_ordinal && composition_vec_ordinal < layer_basis_vec);
+    assert!(composition_ordinal < composition_basis_digest && composition_basis_digest < composition_digest_ordinal);
+    assert!(layer_ordinal < layer_basis_digest && layer_basis_digest <= owner_growths);
+    let retained_layer = &committed.owned_scope().unwrap().layers[&retained_manifest.layers[0]];
+    assert_eq!(retained_layer.basis, retained_manifest.basis);
+    for basis in [&retained_manifest.basis, &retained_layer.basis] {
+        assert!(!basis.sources.is_empty() && basis.sources.len() <= MAX_ITEMS);
+        assert!(basis.sources.len() <= committed.programs.len());
+        let prefix: Vec<_> = committed.programs.iter().take(basis.sources.len())
+            .map(|source| canonical_digest(IdentityDomain::Source, source).unwrap()).collect();
+        assert_eq!(basis.sources, prefix);
+        assert_eq!(basis.graph.identity().unwrap(), basis.frozen.decisions);
+    }
+    for (slot, ordinal, basis) in [
+        (0, composition_basis_vec, &retained_manifest.basis),
+        (2, layer_basis_vec, &retained_layer.basis),
+    ] {
+        let mut history = product_alloc::AllocationContext::fail_nth_growth(
+            std::num::NonZeroUsize::new(ordinal).unwrap(), false);
+        let handle = cold();
+        let (refused, observed, marker) = observe_historical_basis_sources_for_test(|| {
+            handle.load_with_allocation_context(&mut history)
+        });
+        assert_eq!(observed[slot], Some(ordinal));
+        assert_eq!(marker, Some((slot, ordinal)));
+        let failure = match refused {
+            Err(product_store::StoreError::PointerCodec(product_store::PointerCodecFailure::Allocation(failure))) => failure,
+            other => panic!("historical basis sources Vec {slot} did not refuse: {other:?}"),
+        };
+        assert_eq!(failure.kind, product_alloc::AllocationFailureKind::Injected);
+        assert_eq!(failure.site, product_alloc::AllocationSite::Vector);
+        assert_eq!(failure.requested_bytes, Some(basis.sources.len() * std::mem::size_of::<Digest>()));
+        assert_eq!(history.growth_requests(), ordinal);
+        assert_eq!(history.first_failure(), Some(failure));
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+        assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+        assert_eq!(handle.load_with_allocation_context(&mut history).unwrap(), committed);
+        assert_eq!(history.growth_requests(), ordinal + cold_growths);
+        assert_eq!(history.first_failure(), Some(failure));
+        assert_eq!(cold().load().unwrap(), committed);
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+        assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    }
+    eprintln!("HISTORICAL_BASIS_SOURCES composition_vec={composition_basis_vec} composition_digest={composition_basis_digest} layer_vec={layer_basis_vec} layer_digest={layer_basis_digest} history_growths={cold_growths} owner_growths={owner_growths} actual_sources={}", retained_manifest.basis.sources.len());
     for nth in 1..=owner_growths {
         let mut owner = product_alloc::AllocationContext::fail_nth_growth(
             std::num::NonZeroUsize::new(nth).unwrap(), false,
         );
         let handle = cold();
-        let ((load_result, observed, refused), composition_observed, composition_marker) =
-            observe_historical_composition_layers_for_test(|| observe_retained_key_growths_for_test(|| {
+        let (((load_result, observed, refused), composition_observed, composition_marker),
+            basis_observed, basis_marker) =
+            observe_historical_basis_sources_for_test(|| observe_historical_composition_layers_for_test(|| observe_retained_key_growths_for_test(|| {
                 handle.load_with_owner_allocation_contexts(
                     &mut product_alloc::AllocationContext::new(),
                     &mut product_alloc::AllocationContext::new(), &mut owner,
                 )
-            }));
+            })));
+        for (slot, ordinal) in [(1, composition_basis_digest), (3, layer_basis_digest)] {
+            if nth == ordinal {
+                assert_eq!(basis_observed[slot], Some(nth));
+                assert_eq!(basis_marker, Some((slot, nth)),
+                    "injected refusal must originate at the historical basis source digest");
+            }
+        }
         if nth == composition_digest_ordinal {
             assert_eq!(composition_observed[1], Some(nth));
             assert_eq!(composition_marker, Some((1, nth)),
