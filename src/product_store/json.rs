@@ -60,3 +60,7 @@ pub(super) fn parse<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_js
     let Strict(value) = serde_json::from_slice(bytes)?;
     serde_json::from_value(value)
 }
+
+#[path = "json/snapshot.rs"]
+mod snapshot;
+pub(super) use snapshot::parse_snapshot_with_allocations;
