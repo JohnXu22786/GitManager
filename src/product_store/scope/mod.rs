@@ -278,6 +278,97 @@ impl ValidatedOwnedArchive<'_> {
         }
     }
 }
+impl ProjectSnapshot {
+    // Keep an independent unpublished candidate, but copy the selected final
+    // owners directly instead of cloning old data/graph and discarding them.
+    fn clone_for_owned_writer(
+        &self, data: &DataSnapshot, active_revision: &Digest, decisions: &DecisionGraph,
+    ) -> Self {
+        Self {
+            magic: self.magic.clone(),
+            version: self.version,
+            revision: self.revision,
+            programs: self.programs.clone(),
+            active_revision: active_revision.clone(),
+            data: data.clone(),
+            session: self.session.clone(),
+            clock_day: self.clock_day,
+            decisions: decisions.clone(),
+            adoptions: self.adoptions.clone(),
+            operations: self.operations.clone(),
+            artifacts: self.artifacts.clone(),
+            scope: self.scope.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WriterFinalFieldOwners {
+    records: *const Record,
+    events: *const BusinessEvent,
+    decisions: *const ScopedDecision,
+    active: *const u8,
+    magic: *const u8,
+}
+#[cfg(test)]
+impl WriterFinalFieldOwners {
+    fn of(snapshot: &ProjectSnapshot) -> Self {
+        Self {
+            records: snapshot.data.records.as_ptr(),
+            events: snapshot.data.events.as_ptr(),
+            decisions: snapshot.decisions.decisions.as_ptr(),
+            active: snapshot.active_revision.as_str().as_ptr(),
+            magic: snapshot.magic.as_ptr(),
+        }
+    }
+}
+#[cfg(test)]
+struct WriterFinalOwnerTest {
+    route: &'static str,
+    candidate: WriterFinalFieldOwners,
+    current: WriterFinalFieldOwners,
+}
+#[cfg(test)]
+impl WriterFinalOwnerTest {
+    fn capture(current: &ProjectSnapshot, candidate: &ProjectSnapshot, route: &'static str) -> Option<Self> {
+        let thread = std::thread::current();
+        if !matches!(thread.name(), Some(
+            "two_prospectives_survive_later_work_and_exact_pending_resolution"
+            | "combined_transition_reuse_genuine_route"
+            | "actual_locked_retained_boundaries_refuse_changed_fixture_and_retry"
+        )) { return None; }
+        Some(Self { route, candidate: WriterFinalFieldOwners::of(candidate),
+            current: WriterFinalFieldOwners::of(current) })
+    }
+    fn verify(
+        before: Option<Self>, current: &ProjectSnapshot, candidate: &ProjectSnapshot,
+        data: &DataSnapshot, active: &Digest, decisions: &DecisionGraph,
+    ) {
+        let Some(before) = before else { return; };
+        assert!(before.current == WriterFinalFieldOwners::of(current), "original snapshot owner changed");
+        assert!(before.candidate == WriterFinalFieldOwners::of(candidate), "final candidate owner changed");
+        assert_eq!(&candidate.data, data);
+        assert_eq!(&candidate.active_revision, active);
+        assert_eq!(&candidate.decisions, decisions);
+        assert!(before.current.magic != before.candidate.magic);
+        assert!(before.current.active != before.candidate.active);
+        if !current.data.records.is_empty() && !candidate.data.records.is_empty() {
+            assert!(before.current.records != before.candidate.records);
+        }
+        if !current.data.events.is_empty() && !candidate.data.events.is_empty() {
+            assert!(before.current.events != before.candidate.events);
+        }
+        if !current.decisions.decisions.is_empty() && !candidate.decisions.decisions.is_empty() {
+            assert!(before.current.decisions != before.candidate.decisions);
+        }
+        eprintln!("WRITER_FINAL_OWNER_MOVE route={} records={} events={} decisions={} original_records={} original_events={} original_decisions={}",
+            before.route, candidate.data.records.len(), candidate.data.events.len(),
+            candidate.decisions.decisions.len(), current.data.records.len(),
+            current.data.events.len(), current.decisions.decisions.len());
+    }
+}
+
 // Test-only physical ownership witness for the already-independent writer
 // candidate. This does not grant authority or observe a BTreeMap node address.
 #[cfg(test)]

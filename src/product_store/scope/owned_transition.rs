@@ -814,7 +814,10 @@ impl ProductStore {
             decisions,
             Some(&adoption.plan.retire_decisions),
         )?;
-        let mut next = current.clone();
+        let mut next = current.clone_for_owned_writer(
+            &current.data, &fresh.execution.manifest.output, decisions);
+        #[cfg(test)]
+        let final_owner = super::WriterFinalOwnerTest::capture(&current, &next, "transition");
         retain(&mut next, fresh.execution.continuation.before())?;
         retain(&mut next, fresh.execution.continuation.after())?;
         retain(&mut next, fresh.target())?;
@@ -841,8 +844,9 @@ impl ProductStore {
         });
         #[cfg(test)]
         super::ScopeCandidateOwnerMoveTest::verify(owner_move, &next.scope);
-        next.active_revision = fresh.execution.manifest.output.clone();
-        next.decisions = decisions.clone();
+        #[cfg(test)]
+        super::WriterFinalOwnerTest::verify(final_owner, &current, &next,
+            &current.data, &fresh.execution.manifest.output, decisions);
         next.adoptions.push(AdoptionReceipt {
             plan: adoption.plan.clone(),
             previous: current.active_revision.clone(),

@@ -371,7 +371,16 @@ impl ProductStore {
         }
         self.check_owned_plan(&current, &adoption.plan, target, &fresh, mode)?;
         decisions.validate()?;
-        let mut next = current.clone();
+        let (candidate_data, candidate_active) = match mode {
+            OwnedChoiceMode::Activate => (fresh.initialized(), &fresh.manifest.output),
+            OwnedChoiceMode::Record(_) => (&current.data, &current.active_revision),
+        };
+        let mut next = current.clone_for_owned_writer(candidate_data, candidate_active, decisions);
+        #[cfg(test)]
+        let final_owner = super::WriterFinalOwnerTest::capture(&current, &next, match mode {
+            OwnedChoiceMode::Activate => "choice_activate",
+            OwnedChoiceMode::Record(_) => "choice_record",
+        });
         retain(&mut next, &fresh.execution.proof.candidate)?;
         retain(&mut next, fresh.target())?;
         #[cfg(test)]
@@ -420,8 +429,6 @@ impl ProductStore {
                     initialized_compatibility: fresh.compatibility.clone(),
                     revision: next.revision,
                 });
-                next.data = fresh.initialized().clone();
-                next.active_revision = fresh.manifest.output.clone();
             }
             OwnedChoiceMode::Record(ids) => {
                 let rehearsal = fresh.rehearsal(decisions, ids, &adoption.plan)?;
@@ -431,7 +438,9 @@ impl ProductStore {
         next.scope = ScopeEnvelope::OwnedV2(state);
         #[cfg(test)]
         super::ScopeCandidateOwnerMoveTest::verify(owner_move, &next.scope);
-        next.decisions = decisions.clone();
+        #[cfg(test)]
+        super::WriterFinalOwnerTest::verify(final_owner, &current, &next,
+            candidate_data, candidate_active, decisions);
         next.adoptions.push(AdoptionReceipt {
             plan: adoption.plan.clone(),
             previous: current.active_revision.clone(),
