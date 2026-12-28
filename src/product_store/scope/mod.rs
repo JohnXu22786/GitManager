@@ -278,6 +278,65 @@ impl ValidatedOwnedArchive<'_> {
         }
     }
 }
+// Test-only physical ownership witness for the already-independent writer
+// candidate. This does not grant authority or observe a BTreeMap node address.
+#[cfg(test)]
+struct ScopeCandidateOwnerMoveTest {
+    route: &'static str,
+    scalar: bool,
+    layers: Vec<(Digest, *const u8)>,
+    compositions: Vec<(Digest, *const u8)>,
+    rehearsals: Vec<(Digest, *const u8)>,
+}
+#[cfg(test)]
+impl ScopeCandidateOwnerMoveTest {
+    fn capture(scope: &ScopeEnvelope, route: &'static str) -> Option<Self> {
+        let thread = std::thread::current();
+        if !matches!(thread.name(), Some(
+            "two_prospectives_survive_later_work_and_exact_pending_resolution"
+            | "combined_transition_reuse_genuine_route"
+            | "actual_locked_retained_boundaries_refuse_changed_fixture_and_retry"
+        )) { return None; }
+        let (scalar, layers, compositions, rehearsals) = match scope {
+            ScopeEnvelope::ScalarV1(_) => (true, vec![], vec![], vec![]),
+            ScopeEnvelope::OwnedV2(state) => (false,
+                state.layers.iter().map(|(key, value)| {
+                    assert!(!value.operation.is_empty());
+                    (key.clone(), value.operation.as_ptr())
+                }).collect(),
+                state.compositions.iter().map(|(key, value)| {
+                    assert!(!value.operation.is_empty());
+                    (key.clone(), value.operation.as_ptr())
+                }).collect(),
+                state.rehearsals.iter().map(|(key, value)| {
+                    assert!(!value.recorded_by.is_empty());
+                    (key.clone(), value.recorded_by.as_ptr())
+                }).collect(),
+            ),
+        };
+        Some(Self { route, scalar, layers, compositions, rehearsals })
+    }
+    fn verify(before: Option<Self>, scope: &ScopeEnvelope) {
+        let Some(before) = before else { return; };
+        let ScopeEnvelope::OwnedV2(state) = scope else {
+            panic!("writer candidate did not retain owned state");
+        };
+        for (key, ptr) in &before.layers {
+            assert!(state.layers.get(key).is_some_and(|value| value.operation.as_ptr() == *ptr),
+                "candidate layer owner changed");
+        }
+        for (key, ptr) in &before.compositions {
+            assert!(state.compositions.get(key).is_some_and(|value| value.operation.as_ptr() == *ptr),
+                "candidate composition owner changed");
+        }
+        for (key, ptr) in &before.rehearsals {
+            assert!(state.rehearsals.get(key).is_some_and(|value| value.recorded_by.as_ptr() == *ptr),
+                "candidate rehearsal owner changed");
+        }
+        eprintln!("SCOPE_CANDIDATE_OWNER_MOVE route={} scalar={} retained_layers={} retained_compositions={} retained_rehearsals={}",
+            before.route, before.scalar, before.layers.len(), before.compositions.len(), before.rehearsals.len());
+    }
+}
 mod owned_persist;
 #[cfg(test)]
 pub(crate) use owned_persist::{assert_historical_decision_keys_borrowed_parity_for_test, assert_protected_storage_borrowed_parity_for_test, assert_rehearsal_witness_key_parity_for_test, observe_historical_receipt_growth_for_test, observe_retained_key_growths_for_test, observe_historical_composition_layers_for_test, observe_historical_basis_sources_for_test, observe_historical_rehearsal_id_growths_for_test};

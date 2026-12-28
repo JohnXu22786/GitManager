@@ -822,7 +822,10 @@ impl ProductStore {
             .revision
             .checked_add(1)
             .ok_or_else(|| refuse("owned transition", "revision overflow"))?;
-        let mut state = current.owned_scope()?.clone();
+        #[cfg(test)]
+        let owner_move = super::ScopeCandidateOwnerMoveTest::capture(&next.scope, "transition");
+        let revision = next.revision;
+        let state = next.owned_scope_mut()?;
         state.compositions.insert(
             fresh.execution.manifest.identity()?,
             fresh.execution.manifest.clone(),
@@ -834,9 +837,10 @@ impl ProductStore {
             composition: fresh.execution.manifest.identity()?,
             initialization: None,
             initialized_compatibility: fresh.compatibility.clone(),
-            revision: next.revision,
+            revision,
         });
-        next.scope = ScopeEnvelope::OwnedV2(state);
+        #[cfg(test)]
+        super::ScopeCandidateOwnerMoveTest::verify(owner_move, &next.scope);
         next.active_revision = fresh.execution.manifest.output.clone();
         next.decisions = decisions.clone();
         next.adoptions.push(AdoptionReceipt {

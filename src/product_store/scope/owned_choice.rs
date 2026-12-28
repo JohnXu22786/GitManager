@@ -374,12 +374,20 @@ impl ProductStore {
         let mut next = current.clone();
         retain(&mut next, &fresh.execution.proof.candidate)?;
         retain(&mut next, fresh.target())?;
-        let mut state = match &current.scope {
-            ScopeEnvelope::ScalarV1(s) if *s == ScopeState::default() => {
+        #[cfg(test)]
+        let owner_move = super::ScopeCandidateOwnerMoveTest::capture(&next.scope, match mode {
+            OwnedChoiceMode::Activate => "choice_activate",
+            OwnedChoiceMode::Record(_) => "choice_record",
+        });
+        // The candidate already owns its independent copied scope. Its
+        // temporary empty replacement is unpublished and has no heap owners.
+        let mut state = match std::mem::replace(&mut next.scope,
+            ScopeEnvelope::OwnedV2(OwnedScopeStateV2::default())) {
+            ScopeEnvelope::ScalarV1(s) if s == ScopeState::default() => {
                 OwnedScopeStateV2::default()
             }
             ScopeEnvelope::OwnedV2(s) if s.layers.len() < MAX_LAYERS
-                && (s.layers.is_empty() || !s.compositions.is_empty()) => s.clone(),
+                && (s.layers.is_empty() || !s.compositions.is_empty()) => s,
             _ => return Err(refuse("owned adoption", "first committed lineage required")),
         };
         next.revision = current
@@ -421,6 +429,8 @@ impl ProductStore {
             }
         }
         next.scope = ScopeEnvelope::OwnedV2(state);
+        #[cfg(test)]
+        super::ScopeCandidateOwnerMoveTest::verify(owner_move, &next.scope);
         next.decisions = decisions.clone();
         next.adoptions.push(AdoptionReceipt {
             plan: adoption.plan.clone(),
