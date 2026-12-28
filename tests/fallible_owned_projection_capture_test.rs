@@ -189,6 +189,7 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
         panic!("expected cumulative OwnedV2 state");
     };
     assert_eq!(second_owned.layers.len(), 2);
+    assert!(second_owned.rehearsals.is_empty(), "the magic-only reconstruction fixture has no rehearsal IDs");
     for (id, layer) in &first_owned.layers {
         assert_eq!(second_owned.layers.get(id), Some(layer), "second-layer adoption must preserve the first layer's stored metadata and behavior");
     }

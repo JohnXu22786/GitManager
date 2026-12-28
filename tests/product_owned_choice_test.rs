@@ -1115,6 +1115,121 @@ fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
     assert_eq!(cold().load().unwrap(), after);
     assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
     assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+
+    // The genuine retained rehearsal IDs use the independent heterogeneous
+    // cursor, not the original fixed Digest-key or JSON/history allocations.
+    let mut baseline_history = product_alloc::AllocationContext::new();
+    let mut baseline_json = product_alloc::AllocationContext::new();
+    let mut baseline_owner = product_alloc::AllocationContext::new();
+    assert_eq!(cold().load_with_owner_allocation_contexts(
+        &mut baseline_history, &mut baseline_json, &mut baseline_owner,
+    ).unwrap(), after);
+    assert_eq!(baseline_owner.growth_requests(), baseline.growth_requests());
+
+    let mut measured_history = product_alloc::AllocationContext::new();
+    let mut measured_json = product_alloc::AllocationContext::new();
+    let mut measured_owner = product_alloc::AllocationContext::new();
+    let mut measured_heterogeneous = product_alloc::AllocationContext::new();
+    let (loaded, markers) = observe_historical_rehearsal_id_growths_for_test(|| {
+        cold().load_with_heterogeneous_allocation_contexts(
+            &mut measured_history, &mut measured_json,
+            &mut measured_owner, &mut measured_heterogeneous,
+        )
+    });
+    assert_eq!(loaded.unwrap(), after);
+    assert_eq!(measured_history.growth_requests(), baseline_history.growth_requests());
+    assert_eq!(measured_json.growth_requests(), baseline_json.growth_requests());
+    assert_eq!(measured_owner.growth_requests(), baseline_owner.growth_requests());
+    let total = measured_heterogeneous.growth_requests();
+    assert_eq!(measured_heterogeneous.first_failure(), None);
+    assert!(!markers.is_empty());
+    assert!(markers.iter().all(|marker| marker.succeeded && marker.ordinal > 0 && marker.ordinal <= total));
+    assert!(markers.windows(2).all(|pair| pair[0].ordinal < pair[1].ordinal));
+
+    // Each chronological historical reconstruction visits the actual retained
+    // receipts at that basis revision in the BTreeMap's canonical key order.
+    let mut offset = 0;
+    while offset < markers.len() {
+        let basis_revision = markers[offset].basis_revision;
+        let expected: Vec<_> = state.rehearsals.iter()
+            .filter(|(_, rehearsal)| rehearsal.recorded_revision <= basis_revision)
+            .collect();
+        assert!(!expected.is_empty());
+        let end = offset + expected.len();
+        assert!(end <= markers.len());
+        for (marker, (key, rehearsal)) in markers[offset..end].iter().zip(expected) {
+            assert_eq!(marker.basis_revision, basis_revision);
+            assert_eq!(marker.receipt_key, key.as_str());
+            assert_eq!(marker.recorded_by, rehearsal.recorded_by);
+            assert_eq!(marker.recorded_revision, rehearsal.recorded_revision);
+            assert_eq!(marker.bytes, rehearsal.recorded_by.len());
+        }
+        offset = end;
+    }
+    let first_for_id: std::collections::BTreeMap<_, _> = markers.iter().rev()
+        .map(|marker| (marker.recorded_by.as_str(), marker.ordinal)).collect();
+    assert_eq!(first_for_id.keys().copied().collect::<Vec<_>>(), vec!["record-one", "record-two"]);
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+
+    // Nonsticky refusal at each ID's first physical copy; sticky refusal at
+    // every reached physical copy, including repeated historical reconstructions.
+    for (index, expected) in markers.iter().enumerate() {
+        let first = first_for_id[expected.recorded_by.as_str()] == expected.ordinal;
+        for sticky in [false, true] {
+            if !sticky && !first { continue; }
+            let handle = cold();
+            let mut failing = product_alloc::AllocationContext::fail_nth_growth(
+                std::num::NonZeroUsize::new(expected.ordinal).unwrap(), sticky,
+            );
+            let (refused, observed) = observe_historical_rehearsal_id_growths_for_test(|| {
+                handle.load_with_heterogeneous_allocation_contexts(
+                    &mut product_alloc::AllocationContext::new(),
+                    &mut product_alloc::AllocationContext::new(),
+                    &mut product_alloc::AllocationContext::new(), &mut failing,
+                )
+            });
+            assert_eq!(observed.len(), index + 1);
+            assert_eq!(&observed[..index], &markers[..index]);
+            let actual = observed.last().unwrap();
+            assert!(!actual.succeeded);
+            assert_eq!(actual.ordinal, expected.ordinal);
+            assert_eq!(actual.receipt_key, expected.receipt_key);
+            assert_eq!(actual.recorded_by, expected.recorded_by);
+            assert_eq!(actual.recorded_revision, expected.recorded_revision);
+            assert_eq!(actual.basis_revision, expected.basis_revision);
+            assert_eq!(actual.bytes, expected.bytes);
+            let failure = match refused {
+                Err(product_store::StoreError::PointerCodec(
+                    product_store::PointerCodecFailure::Allocation(failure)
+                )) => failure,
+                other => panic!("historical rehearsal ID growth did not refuse: {other:?}"),
+            };
+            assert_eq!(failure.kind, product_alloc::AllocationFailureKind::Injected);
+            assert_eq!(failure.site, product_alloc::AllocationSite::String);
+            assert_eq!(failure.requested_bytes, Some(expected.bytes));
+            assert_eq!(failing.growth_requests(), expected.ordinal);
+            assert_eq!(failing.first_failure(), Some(failure));
+            assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+            assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+            if sticky {
+                assert_eq!(handle.load().unwrap(), after);
+            } else {
+                assert_eq!(handle.load_with_heterogeneous_allocation_contexts(
+                    &mut product_alloc::AllocationContext::new(),
+                    &mut product_alloc::AllocationContext::new(),
+                    &mut product_alloc::AllocationContext::new(), &mut failing,
+                ).unwrap(), after);
+                assert_eq!(failing.growth_requests(), expected.ordinal + total);
+                assert_eq!(failing.first_failure(), Some(failure));
+            }
+            assert_eq!(cold().load().unwrap(), after);
+            assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+            assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+        }
+    }
+    eprintln!("HISTORICAL_REHEARSAL_IDS total={total} markers={markers:?} history_growths={} json_growths={} owner_growths={}",
+        measured_history.growth_requests(), measured_json.growth_requests(), measured_owner.growth_requests());
 }
 
 #[test]

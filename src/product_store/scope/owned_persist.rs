@@ -1344,6 +1344,62 @@ fn record_retained_key_growth(slot: usize, prior: usize, meter: &ProofMeter,
 }
 
 #[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HistoricalRehearsalIdGrowth {
+    pub(crate) ordinal: usize,
+    pub(crate) receipt_key: String,
+    pub(crate) recorded_by: String,
+    pub(crate) recorded_revision: u64,
+    pub(crate) basis_revision: u64,
+    pub(crate) bytes: usize,
+    pub(crate) succeeded: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    // Only actual retained historical rehearsal recorded_by growth requests.
+    // A disabled observer stores nothing and never affects the real cursor.
+    static HISTORICAL_REHEARSAL_ID_GROWTHS: std::cell::RefCell<Option<Vec<HistoricalRehearsalIdGrowth>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn observe_historical_rehearsal_id_growths_for_test<T>(
+    load: impl FnOnce() -> T,
+) -> (T, Vec<HistoricalRehearsalIdGrowth>) {
+    HISTORICAL_REHEARSAL_ID_GROWTHS.with(|slots| {
+        assert!(slots.borrow().is_none(), "nested historical rehearsal ID growth probe");
+        *slots.borrow_mut() = Some(Vec::new());
+        let result = load();
+        (result, slots.borrow_mut().take().expect("armed historical rehearsal ID growth probe"))
+    })
+}
+
+#[cfg(test)]
+fn record_historical_rehearsal_id_growth(
+    key: &Digest, rehearsal: &OwnedRehearsalV2, basis_revision: u64, prior: usize, meter: &ProofMeter,
+    result: &std::result::Result<String, crate::product_alloc::AllocationFailure>,
+) {
+    if !meter.authenticated_reconstruction_cache() || meter.heterogeneous_allocations.growth_requests() == prior {
+        return;
+    }
+    HISTORICAL_REHEARSAL_ID_GROWTHS.with(|slots| {
+        if let Some(slots) = slots.borrow_mut().as_mut() {
+            assert_eq!(meter.heterogeneous_allocations.growth_requests(), prior + 1);
+            slots.push(HistoricalRehearsalIdGrowth {
+                ordinal: prior + 1,
+                receipt_key: key.as_str().to_owned(),
+                recorded_by: rehearsal.recorded_by.clone(),
+                recorded_revision: rehearsal.recorded_revision,
+                basis_revision,
+                bytes: rehearsal.recorded_by.len(),
+                succeeded: result.is_ok(),
+            });
+        }
+    });
+}
+
+#[cfg(test)]
 thread_local! {
     // Independent probe: actual historical active digest ownership, not a
     // composition/layer/rehearsal slot or a synthetic allocation.
@@ -1649,7 +1705,25 @@ fn retained_state(state: &OwnedScopeStateV2, revision: u64,
                 let key = id.try_copy_with(&mut meter.owner_allocations);
                 #[cfg(test)]
                 record_retained_key_growth(2, prior, meter, &key);
-                Ok::<_, StoreError>((key?, p.clone()))
+                Ok::<_, StoreError>((key?, OwnedRehearsalV2 {
+                    version: p.version,
+                    manifest: p.manifest.clone(),
+                    seed: p.seed.clone(),
+                    layer: p.layer.clone(),
+                    initialization: p.initialization.clone(),
+                    compatibility: p.compatibility.clone(),
+                    recorded_by: {
+                        #[cfg(test)]
+                        let prior = meter.heterogeneous_allocations.growth_requests();
+                        let result = crate::product_alloc::try_copy_str(&p.recorded_by,
+                            &mut meter.heterogeneous_allocations, crate::product_alloc::AllocationSite::String);
+                        #[cfg(test)]
+                        record_historical_rehearsal_id_growth(id, p, revision, prior, meter, &result);
+                        result?
+                    },
+                    recorded_revision: p.recorded_revision,
+                    witnesses: p.witnesses.clone(),
+                }))
             })
             .collect::<Result<BTreeMap<_, _>>>()?,
         correspondences: state
