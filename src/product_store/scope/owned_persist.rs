@@ -1330,6 +1330,80 @@ pub(crate) fn assert_rehearsal_witness_key_parity_for_test(snapshot: &ProjectSna
     assert_eq!(checked, 2);
 }
 
+#[cfg(test)]
+pub(crate) fn assert_protected_storage_borrowed_parity_for_test(snapshot: &ProjectSnapshot) {
+    let mut meter = ProofMeter::new(ProofBudget::default(), Arc::new(AtomicBool::new(false))).unwrap();
+    let registry = reconstruct_persisted_history(snapshot, &mut meter).unwrap();
+    let state = snapshot.owned_scope().unwrap();
+
+    let owned_candidates: BTreeSet<_> = registry.epochs.iter()
+        .filter_map(|epoch| registry.manifests.get(&epoch.output))
+        .filter(|manifest| manifest.transition == ScopeTransition::Adoption)
+        .map(|manifest| manifest.business.clone()).collect();
+    let borrowed_candidates: BTreeSet<_> = registry.epochs.iter()
+        .filter_map(|epoch| registry.manifests.get(&epoch.output))
+        .filter(|manifest| manifest.transition == ScopeTransition::Adoption)
+        .map(|manifest| &manifest.business).collect();
+    assert!(!owned_candidates.is_empty());
+    assert_eq!(owned_candidates.iter().collect::<Vec<_>>(), borrowed_candidates.iter().copied().collect::<Vec<_>>());
+    let mut owned = BTreeMap::new();
+    let mut borrowed: BTreeMap<(&str, &str), &Type> = BTreeMap::new();
+    for source in &snapshot.programs {
+        let id = revision(source).unwrap();
+        assert_eq!(owned_candidates.contains(&id), borrowed_candidates.contains(&id));
+        if state.compositions.values().any(|m| m.output == id) {
+            for e in &source.program.entities {
+                for f in &e.fields {
+                    if f.id.starts_with(RESERVED_PREFIX) {
+                        let before = owned.insert((e.id.clone(), f.id.clone()), f.value_type.clone());
+                        let before_borrowed = borrowed.insert((e.id.as_str(), f.id.as_str()), &f.value_type);
+                        assert_eq!(before.as_ref(), before_borrowed);
+                    }
+                }
+            }
+        }
+    }
+    assert!(!owned.is_empty());
+    assert_eq!(owned.len(), borrowed.len());
+    for ((entity, field), ty) in &owned {
+        assert_eq!(borrowed.get(&(entity.as_str(), field.as_str())).copied(), Some(ty));
+    }
+    let assert_lookup = |entity: &str, field: &str, ty: &Type, expected: bool| {
+        assert_eq!(owned.get(&(entity.to_owned(), field.to_owned())) == Some(ty), expected);
+        assert_eq!(borrowed.get(&(entity, field)).copied() == Some(ty), expected);
+    };
+    let mut live = 0;
+    for e in &snapshot.data.schema {
+        for f in &e.fields {
+            if f.id.starts_with(RESERVED_PREFIX) {
+                assert_lookup(&e.id, &f.id, &f.value_type, true);
+                let wrong_type = if f.value_type == Type::Boolean { Type::Integer } else { Type::Boolean };
+                assert_lookup(&e.id, &f.id, &wrong_type, false);
+                let absent_field = format!("{RESERVED_PREFIX}unknown-protected-control");
+                assert_lookup(&e.id, &absent_field, &f.value_type, false);
+                live += 1;
+            }
+        }
+    }
+    assert!(live > 0);
+
+    // Exercise a deliberately repeated declaration in scratch only, using an
+    // actual authenticated key and a different type; both retain the final type.
+    let (&(entity, field), &original) = borrowed.iter().next().unwrap();
+    let changed = if *original == Type::Boolean { Type::Integer } else { Type::Boolean };
+    let mut duplicate_owned = BTreeMap::new();
+    let mut duplicate_borrowed: BTreeMap<(&str, &str), &Type> = BTreeMap::new();
+    for ty in [original, &changed, original] {
+        let before = duplicate_owned.insert((entity.to_owned(), field.to_owned()), ty.clone());
+        let before_borrowed = duplicate_borrowed.insert((entity, field), ty);
+        assert_eq!(before.as_ref(), before_borrowed);
+    }
+    assert_eq!(duplicate_owned.len(), 1);
+    assert_eq!(duplicate_borrowed.len(), 1);
+    assert_eq!(duplicate_owned.get(&(entity.to_owned(), field.to_owned())), Some(original));
+    assert_eq!(duplicate_borrowed.get(&(entity, field)).copied(), Some(original));
+}
+
 // Keep the original filter order and construct the real historical vectors.
 // A miss copies nothing; growth is geometric so a long prefix is not rebuilt
 // with a per-element exact reallocation. The source slice bounds every reserve.
@@ -3164,9 +3238,9 @@ $($prospective_arc)*
     let authenticated_owned_candidates: BTreeSet<_> = $result.epochs.iter()
         .filter_map(|epoch| $result.manifests.get(&epoch.output))
         .filter(|manifest| manifest.transition == ScopeTransition::Adoption)
-        .map(|manifest| manifest.business.clone())
+        .map(|manifest| &manifest.business)
         .collect();
-    let mut declared = BTreeMap::new();
+    let mut declared: BTreeMap<(&str, &str), &Type> = BTreeMap::new();
     for source in &$snapshot.programs {
         let id = revision(source)?;
         if !$result.recipes.contains_key(&id) && !authenticated_owned_candidates.contains(&id) {
@@ -3176,7 +3250,7 @@ $($prospective_arc)*
             for e in &source.program.entities {
                 for f in &e.fields {
                     if f.id.starts_with(RESERVED_PREFIX) {
-                        declared.insert((e.id.clone(), f.id.clone()), f.value_type.clone());
+                        declared.insert((e.id.as_str(), f.id.as_str()), &f.value_type);
                     }
                 }
             }
@@ -3185,7 +3259,7 @@ $($prospective_arc)*
     for e in &$snapshot.data.schema {
         for f in &e.fields {
             if f.id.starts_with(RESERVED_PREFIX)
-                && declared.get(&(e.id.clone(), f.id.clone())) != Some(&f.value_type)
+                && declared.get(&(e.id.as_str(), f.id.as_str())).copied() != Some(&f.value_type)
             {
                 return Err(err("unregistered or prospective protected storage"));
             }
