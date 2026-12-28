@@ -1743,7 +1743,8 @@ fn historical_basis(
         }
     };
     let result = ProjectSnapshot {
-        magic: snapshot.magic.clone(),
+        magic: crate::product_alloc::try_copy_str(&snapshot.magic,
+            &mut meter.heterogeneous_allocations, crate::product_alloc::AllocationSite::String)?,
         version: basis.container_format,
         revision: frozen.revision,
         programs,

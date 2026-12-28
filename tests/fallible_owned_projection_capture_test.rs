@@ -379,6 +379,97 @@ fn committed_owned_lineage_can_continue_common_fact_recording() {
     let owner_growths = owner_context.growth_requests();
     assert!(owner_growths > 0, "cold rebuild must copy registry digest keys");
     assert!(layer_ordinal <= owner_growths);
+
+    // The independently injected variable-owner stream must reach the real
+    // historical snapshot string, not a fixed Digest or an input JSON owner.
+    let mut baseline_history = product_alloc::AllocationContext::new();
+    let mut baseline_json = product_alloc::AllocationContext::new();
+    let mut baseline_owner = product_alloc::AllocationContext::new();
+    assert_eq!(cold().load_with_owner_allocation_contexts(
+        &mut baseline_history, &mut baseline_json, &mut baseline_owner,
+    ).unwrap(), committed);
+    assert_eq!(baseline_history.growth_requests(), cold_growths);
+    assert_eq!(baseline_owner.growth_requests(), owner_growths);
+
+    let mut measured_history = product_alloc::AllocationContext::new();
+    let mut measured_json = product_alloc::AllocationContext::new();
+    let mut measured_owner = product_alloc::AllocationContext::new();
+    let mut measured_heterogeneous = product_alloc::AllocationContext::new();
+    assert_eq!(cold().load_with_heterogeneous_allocation_contexts(
+        &mut measured_history, &mut measured_json, &mut measured_owner,
+        &mut measured_heterogeneous,
+    ).unwrap(), committed);
+    assert_eq!(measured_history.growth_requests(), baseline_history.growth_requests());
+    assert_eq!(measured_json.growth_requests(), baseline_json.growth_requests());
+    assert_eq!(measured_owner.growth_requests(), baseline_owner.growth_requests());
+    let heterogeneous_growths = measured_heterogeneous.growth_requests();
+    assert!(heterogeneous_growths > 0, "cold reconstruction must copy historical magic");
+    assert_eq!(measured_heterogeneous.first_failure(), None);
+    assert!(!committed.magic.is_empty());
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+
+    let handle = cold();
+    let mut heterogeneous = product_alloc::AllocationContext::fail_nth_growth(
+        std::num::NonZeroUsize::new(1).unwrap(), false,
+    );
+    let failure = match handle.load_with_heterogeneous_allocation_contexts(
+        &mut product_alloc::AllocationContext::new(),
+        &mut product_alloc::AllocationContext::new(),
+        &mut product_alloc::AllocationContext::new(), &mut heterogeneous,
+    ) {
+        Err(product_store::StoreError::PointerCodec(
+            product_store::PointerCodecFailure::Allocation(failure)
+        )) => failure,
+        other => panic!("historical magic did not refuse: {other:?}"),
+    };
+    assert_eq!(failure.kind, product_alloc::AllocationFailureKind::Injected);
+    assert_eq!(failure.site, product_alloc::AllocationSite::String);
+    assert_eq!(failure.requested_bytes, Some(committed.magic.len()));
+    assert_eq!(heterogeneous.growth_requests(), 1);
+    assert_eq!(heterogeneous.first_failure(), Some(failure));
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    assert_eq!(handle.load_with_heterogeneous_allocation_contexts(
+        &mut product_alloc::AllocationContext::new(),
+        &mut product_alloc::AllocationContext::new(),
+        &mut product_alloc::AllocationContext::new(), &mut heterogeneous,
+    ).unwrap(), committed);
+    assert_eq!(heterogeneous.growth_requests(), 1 + heterogeneous_growths);
+    assert_eq!(heterogeneous.first_failure(), Some(failure));
+    assert_eq!(cold().load().unwrap(), committed);
+    assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+    assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+
+    for nth in 1..=heterogeneous_growths {
+        let handle = cold();
+        let mut failing = product_alloc::AllocationContext::fail_nth_growth(
+            std::num::NonZeroUsize::new(nth).unwrap(), true,
+        );
+        let failure = match handle.load_with_heterogeneous_allocation_contexts(
+            &mut product_alloc::AllocationContext::new(),
+            &mut product_alloc::AllocationContext::new(),
+            &mut product_alloc::AllocationContext::new(), &mut failing,
+        ) {
+            Err(product_store::StoreError::PointerCodec(
+                product_store::PointerCodecFailure::Allocation(failure)
+            )) => failure,
+            other => panic!("heterogeneous growth {nth}/{heterogeneous_growths} did not refuse: {other:?}"),
+        };
+        assert_eq!(failure.kind, product_alloc::AllocationFailureKind::Injected);
+        assert_eq!(failure.site, product_alloc::AllocationSite::String);
+        assert_eq!(failure.requested_bytes, Some(committed.magic.len()));
+        assert_eq!(failing.growth_requests(), nth);
+        assert_eq!(failing.first_failure(), Some(failure));
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+        assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+        assert_eq!(handle.load().unwrap(), committed);
+        assert_eq!(std::fs::read(&current_path).unwrap(), current_before);
+        assert_eq!(std::fs::read(&object_path).unwrap(), object_before);
+    }
+    eprintln!("HISTORICAL_MAGIC first_ordinal=1 heterogeneous_growths={heterogeneous_growths} bytes={} history_growths={cold_growths} json_growths={} owner_growths={owner_growths}",
+        committed.magic.len(), measured_json.growth_requests());
+
     let composition_vec_ordinal = composition_vec_ordinal.expect("actual historical composition layers vector");
     let composition_digest_ordinal = composition_digest_ordinal.expect("actual historical composition layer digest");
     assert!(composition_vec_ordinal <= cold_growths);

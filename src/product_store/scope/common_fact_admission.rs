@@ -65,6 +65,9 @@ pub(crate) struct ProofMeter {
     // Fixed digest key ownership during registry rebuild; independent of the
     // historical row cursor and of the cumulative proof-work budget.
     pub(super) owner_allocations: crate::product_alloc::AllocationContext,
+    // Actual variable-layout historical owners. Keep old digest and vector
+    // growth streams independent; this context follows the live replay meter.
+    pub(super) heterogeneous_allocations: crate::product_alloc::AllocationContext,
     protected_projections: BTreeMap<(Digest, u64, i32, Digest, Digest, Digest), DataValue>,
     #[cfg(test)]
     adoption_diagnostic: (u64, u8, u32, u8),
@@ -90,6 +93,7 @@ impl ProofMeter {
             epoch_buffer: Vec::new(),
             history_allocations: crate::product_alloc::AllocationContext::new(),
             owner_allocations: crate::product_alloc::AllocationContext::new(),
+            heterogeneous_allocations: crate::product_alloc::AllocationContext::new(),
             predecessor: None,
             protected_projections: BTreeMap::new(),
             #[cfg(test)]
@@ -123,6 +127,7 @@ impl ProofMeter {
             epoch_buffer: Vec::new(),
             history_allocations: crate::product_alloc::AllocationContext::new(),
             owner_allocations: crate::product_alloc::AllocationContext::new(),
+            heterogeneous_allocations: crate::product_alloc::AllocationContext::new(),
             predecessor: None, protected_projections: BTreeMap::new(),
             #[cfg(test)]
             adoption_diagnostic: self.adoption_diagnostic,
