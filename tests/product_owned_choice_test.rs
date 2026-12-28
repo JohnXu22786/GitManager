@@ -1072,13 +1072,16 @@ fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
     let object_before = std::fs::read(&object_path).unwrap();
     let mut baseline = product_alloc::AllocationContext::new();
     let (loaded, [_, _, rehearsal_ordinal], baseline_refusal) =
-        observe_retained_key_growths_for_test(|| cold().load_with_owner_allocation_contexts(
-            &mut product_alloc::AllocationContext::new(),
-            &mut product_alloc::AllocationContext::new(), &mut baseline,
-        ));
+        observe_retained_key_growths_for_test(|| ProductStore::assert_returned_snapshot_owner_move_for_test(|| {
+            cold().load_with_owner_allocation_contexts(
+                &mut product_alloc::AllocationContext::new(),
+                &mut product_alloc::AllocationContext::new(), &mut baseline,
+            )
+        }));
     assert_rehearsal_witness_key_parity_for_test(loaded.as_ref().unwrap());
     assert_protected_storage_borrowed_parity_for_test(loaded.as_ref().unwrap());
     assert_historical_decision_keys_borrowed_parity_for_test(loaded.as_ref().unwrap());
+    cold().assert_snapshot_load_ownership_routes_for_test(loaded.as_ref().unwrap());
     assert_eq!(loaded.unwrap(), after);
     assert_eq!(baseline_refusal, None);
     let ordinal = rehearsal_ordinal.expect("real historical rehearsal key growth");
@@ -1134,11 +1137,14 @@ fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
     let mut measured_owner = product_alloc::AllocationContext::new();
     let mut measured_heterogeneous = product_alloc::AllocationContext::new();
     let (loaded, markers) = observe_historical_rehearsal_id_growths_for_test(|| {
-        cold().load_with_heterogeneous_allocation_contexts(
-            &mut measured_history, &mut measured_json,
-            &mut measured_owner, &mut measured_heterogeneous,
-        )
+        ProductStore::assert_returned_snapshot_owner_move_for_test(|| {
+            cold().load_with_heterogeneous_allocation_contexts(
+                &mut measured_history, &mut measured_json,
+                &mut measured_owner, &mut measured_heterogeneous,
+            )
+        })
     });
+    eprintln!("SNAPSHOT_OWNER_MOVE four_stream=true");
     assert_eq!(loaded.unwrap(), after);
     assert_eq!(measured_history.growth_requests(), baseline_history.growth_requests());
     assert_eq!(measured_json.growth_requests(), baseline_json.growth_requests());

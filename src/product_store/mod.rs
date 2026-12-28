@@ -326,6 +326,34 @@ thread_local! {
     static LOCKED_CURRENT_TEST_MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SnapshotOwnerMoveTest {
+    magic: *const u8,
+    programs: *const CapturedProgram,
+}
+#[cfg(test)]
+thread_local! {
+    // None is unarmed; Some(None) awaits one actual validated owner.
+    static SNAPSHOT_OWNER_MOVE_TEST: std::cell::Cell<Option<Option<SnapshotOwnerMoveTest>>> =
+        const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+impl SnapshotOwnerMoveTest {
+    fn of(snapshot: &ProjectSnapshot) -> Self {
+        assert!(!snapshot.magic.is_empty() && !snapshot.programs.is_empty());
+        Self { magic: snapshot.magic.as_ptr(), programs: snapshot.programs.as_ptr() }
+    }
+    fn record(snapshot: &ProjectSnapshot) {
+        SNAPSHOT_OWNER_MOVE_TEST.with(|state| {
+            if let Some(previous) = state.get() {
+                assert!(previous.is_none(), "unexpected second validated owner");
+                state.set(Some(Some(Self::of(snapshot))));
+            }
+        });
+    }
+}
+
 impl LockedCurrent<'_> {
     /// Still read and check CURRENT and its object. Only an exact-byte repeat
     /// can avoid parsing and canonicalizing the same authenticated snapshot.
@@ -363,6 +391,7 @@ impl LockedCurrent<'_> {
                     store.require_upgrade_complete(snapshot)?;
                     Ok(snapshot == expected)
                 },
+                |_, value| value,
             )
         })();
         if result.is_err() {
@@ -435,7 +464,8 @@ impl ProductStore {
             let mut proof = None;
             let snapshot = self.finish_current_input(
                 pointer, bytes, false, &mut allocations, &mut AllocationContext::new(), &mut AllocationContext::new(),
-                &mut AllocationContext::new(), Some(&mut proof), |snapshot, _| Ok::<_, StoreError>(snapshot.clone()),
+                &mut AllocationContext::new(), Some(&mut proof), |_, _| Ok::<_, StoreError>(()),
+                |snapshot, ()| snapshot,
             )?;
             self.require_upgrade_complete(&snapshot)?;
             Ok((snapshot, proof))
@@ -818,9 +848,8 @@ impl ProductStore {
         heterogeneous_allocations: &mut AllocationContext) -> Result<ProjectSnapshot> {
         let result = self
             .load_current_with_archive_allocations(false, allocations, json_allocations,
-                owner_allocations, heterogeneous_allocations, |snapshot, _| {
-                Ok(snapshot.clone())
-            })
+                owner_allocations, heterogeneous_allocations, |_, _| Ok(()),
+                |snapshot, ()| snapshot)
             .and_then(|snapshot| {
                 self.require_upgrade_complete(&snapshot)?;
                 Ok(snapshot)
@@ -830,8 +859,68 @@ impl ProductStore {
         }
         result
     }
+    #[cfg(test)]
+    pub(crate) fn assert_returned_snapshot_owner_move_for_test(
+        load: impl FnOnce() -> Result<ProjectSnapshot>,
+    ) -> Result<ProjectSnapshot> {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) { SNAPSHOT_OWNER_MOVE_TEST.with(|state| state.set(None)); }
+        }
+        SNAPSHOT_OWNER_MOVE_TEST.with(|state| {
+            assert!(state.get().is_none(), "nested owner observation");
+            state.set(Some(None));
+        });
+        let _reset = Reset;
+        let returned = load()?;
+        let before = SNAPSHOT_OWNER_MOVE_TEST.with(|state| state.get().flatten()).unwrap();
+        assert!(before == SnapshotOwnerMoveTest::of(&returned), "validated owner was not moved");
+        Ok(returned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_snapshot_load_ownership_routes_for_test(&self, expected: &ProjectSnapshot) {
+        // The ordinary cold and warm paths actually return their parsed heap
+        // owners, even when the authenticated registry is reused.
+        let initial = self.validation_cache_stats();
+        assert_eq!(Self::assert_returned_snapshot_owner_move_for_test(|| self.load()).unwrap(), *expected);
+        let cold = self.validation_cache_stats();
+        assert_eq!(cold, (initial.0, initial.1 + 1));
+        assert_eq!(Self::assert_returned_snapshot_owner_move_for_test(|| self.load()).unwrap(), *expected);
+        let warm = self.validation_cache_stats();
+        assert_eq!(warm, (cold.0 + 1, cold.1));
+        {
+            let lock = self.root.lock().unwrap();
+            let current = Self::assert_returned_snapshot_owner_move_for_test(|| {
+                let (current, proof) = self.load_locked_current(&lock)?;
+                let checked = self.locked_current(&lock, &current, proof).unwrap();
+                assert!(checked.matches(self, expected)?);
+                drop(checked);
+                Ok(current)
+            }).unwrap();
+            assert_eq!(current, *expected);
+        }
+        self.with_verified_snapshot(|snapshot, archive| {
+            assert_eq!(snapshot, expected);
+            assert!(archive.unwrap().belongs_to(snapshot));
+            Ok::<_, StoreError>(())
+        }).unwrap();
+        let refused = self.with_verified_snapshot(|snapshot, archive| {
+            assert_eq!(snapshot, expected);
+            assert!(archive.unwrap().belongs_to(snapshot));
+            Err::<(), _>(StoreError::Conflict("owner move callback refusal control".into()))
+        });
+        assert!(matches!(refused, Err(StoreError::Conflict(ref message))
+            if message == "owner move callback refusal control"));
+        assert!(self.validation_cache_guard().verified.is_none());
+        let before_retry = self.validation_cache_stats();
+        assert_eq!(Self::assert_returned_snapshot_owner_move_for_test(|| self.load()).unwrap(), *expected);
+        assert_eq!(self.validation_cache_stats(), (before_retry.0, before_retry.1 + 1));
+        eprintln!("SNAPSHOT_OWNER_MOVE ordinary_cold=true ordinary_warm=true locked=true archive_borrow=true callback_refusal_retry=true");
+    }
+
     fn load_current(&self) -> Result<ProjectSnapshot> {
-        self.load_current_with_archive(false, |snapshot, _| Ok(snapshot.clone()))
+        self.load_current_with_archive(false, |_, _| Ok(()), |snapshot, ()| snapshot)
     }
     pub(crate) fn with_verified_snapshot<T, E>(
         &self,
@@ -846,28 +935,29 @@ impl ProductStore {
         let result = self.load_current_with_archive(true, |snapshot, archive| {
             self.require_upgrade_complete(snapshot)?;
             consume(snapshot, archive)
-        });
+        }, |_, value| value);
         if result.is_err() {
             self.clear_validation_cache();
         }
         result
     }
-    fn load_current_with_archive<T, E>(
+    fn load_current_with_archive<T, U, E>(
         &self,
         include_archive: bool,
         consume: impl FnOnce(
             &ProjectSnapshot,
             Option<&scope::ValidatedOwnedArchive<'_>>,
         ) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E>
+        finish: impl FnOnce(ProjectSnapshot, T) -> U,
+    ) -> std::result::Result<U, E>
     where
         E: From<StoreError>,
     {
         let mut allocations = AllocationContext::new();
         self.load_current_with_archive_allocations(include_archive, &mut allocations,
-            &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), consume)
+            &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), consume, finish)
     }
-    fn load_current_with_archive_allocations<T, E>(
+    fn load_current_with_archive_allocations<T, U, E>(
         &self,
         include_archive: bool,
         allocations: &mut AllocationContext,
@@ -878,13 +968,14 @@ impl ProductStore {
             &ProjectSnapshot,
             Option<&scope::ValidatedOwnedArchive<'_>>,
         ) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E>
+        finish: impl FnOnce(ProjectSnapshot, T) -> U,
+    ) -> std::result::Result<U, E>
     where
         E: From<StoreError>,
     {
         let (pointer, bytes) = self.read_current_input(allocations)?;
         self.finish_current_input(pointer, bytes, include_archive, allocations, json_allocations,
-            owner_allocations, heterogeneous_allocations, None, consume)
+            owner_allocations, heterogeneous_allocations, None, consume, finish)
     }
 
     fn read_current_input(&self, allocations: &mut AllocationContext) -> Result<(Pointer, Vec<u8>)> {
@@ -917,7 +1008,7 @@ impl ProductStore {
         Ok((pointer, bytes))
     }
 
-    fn finish_current_input<T, E>(
+    fn finish_current_input<T, U, E>(
         &self, pointer: Pointer, bytes: Vec<u8>, include_archive: bool,
         allocations: &mut AllocationContext, json_allocations: &mut AllocationContext,
         owner_allocations: &mut AllocationContext,
@@ -926,7 +1017,8 @@ impl ProductStore {
         consume: impl FnOnce(
             &ProjectSnapshot, Option<&scope::ValidatedOwnedArchive<'_>>,
         ) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> where E: From<StoreError> {
+        finish: impl FnOnce(ProjectSnapshot, T) -> U,
+    ) -> std::result::Result<U, E> where E: From<StoreError> {
         let snapshot = json::parse_snapshot_with_allocations(&bytes, json_allocations)?;
         if canonical_digest(IdentityDomain::Data, &snapshot).map_err(StoreError::from)? != pointer.object {
             return Err(StoreError::Corrupt(
@@ -1007,7 +1099,14 @@ impl ProductStore {
         } else {
             None
         };
-        consume(&snapshot, archive.as_ref())
+        // The archive is bound to this exact borrowed snapshot. Complete
+        // the validated callback before releasing it and moving the sole DTO
+        // owner; an error never reaches the nonfallible finishing closure.
+        let value = consume(&snapshot, archive.as_ref())?;
+        drop(archive);
+        #[cfg(test)]
+        SnapshotOwnerMoveTest::record(&snapshot);
+        Ok(finish(snapshot, value))
     }
     fn save(
         &self,
