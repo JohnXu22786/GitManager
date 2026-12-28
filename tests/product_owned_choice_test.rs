@@ -941,6 +941,9 @@ fn distinct_historical_intentions_and_pending_terminal_history_survive_real_comm
 #[test]
 fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
     let (_dir, store, a, b) = setup_operable();
+    let scalar = store.load().unwrap();
+    IntentArchive::new(ProductStore::open(_dir.path().join("store")).unwrap())
+        .assert_retained_snapshot_owner_move_for_test(&scalar);
     let p = prepared(&store, &a, &b, "recipe-one");
     let first = pending_choice(
         &store,
@@ -1082,6 +1085,7 @@ fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
     assert_protected_storage_borrowed_parity_for_test(loaded.as_ref().unwrap());
     assert_historical_decision_keys_borrowed_parity_for_test(loaded.as_ref().unwrap());
     cold().assert_snapshot_load_ownership_routes_for_test(loaded.as_ref().unwrap());
+    IntentArchive::new(cold()).assert_retained_snapshot_owner_move_for_test(loaded.as_ref().unwrap());
     assert_eq!(loaded.unwrap(), after);
     assert_eq!(baseline_refusal, None);
     let ordinal = rehearsal_ordinal.expect("real historical rehearsal key growth");

@@ -157,9 +157,47 @@ impl IntentArchive {
     pub(super) fn snapshot_with_validated_registry(
         &self,
     ) -> Result<(ProjectSnapshot, Option<crate::product_store::scope::ValidatedOwnedSnapshot>)> {
-        Ok(self.store.with_verified_snapshot(|snapshot, archive| {
-            Ok::<_, DecisionError>((snapshot.clone(), archive.map(|archive| archive.retain_snapshot())))
-        })?)
+        Ok(self.store.load_with_retained_snapshot()?)
+    }
+    #[cfg(test)]
+    pub(crate) fn assert_retained_snapshot_owner_move_for_test(&self, expected: &ProjectSnapshot) {
+        let expect_owned = expected.owned_scope().is_ok();
+        let check = || {
+            let (mut returned, retained) = ProductStore::assert_returned_snapshot_pair_owner_move_for_test(
+                || self.snapshot_with_validated_registry()
+            ).unwrap();
+            assert_eq!(&returned, expected);
+            assert_eq!(retained.is_some(), expect_owned);
+            if let Some(retained) = retained {
+                assert!(retained.belongs_to(&returned));
+                assert_eq!(retained.snapshot(), expected);
+                // Test-only mutation of the independent caller DTO cannot
+                // mutate the retained proof's own snapshot or authority.
+                returned.magic.push('!');
+                assert!(!retained.belongs_to(&returned));
+                assert_eq!(retained.snapshot(), expected);
+            }
+        };
+        let initial = self.store.validation_cache_stats();
+        check();
+        let cold = self.store.validation_cache_stats();
+        assert_eq!(cold, (initial.0, initial.1 + 1));
+        check();
+        let warm = self.store.validation_cache_stats();
+        assert_eq!(warm, (cold.0 + 1, cold.1));
+
+        let refused = self.store.with_verified_snapshot(|snapshot, archive| {
+            assert_eq!(snapshot, expected);
+            assert_eq!(archive.is_some(), expect_owned);
+            if let Some(archive) = archive { assert!(archive.belongs_to(snapshot)); }
+            Err::<(), _>(crate::product_store::StoreError::Conflict("retained snapshot invalidation control".into()))
+        });
+        assert!(matches!(refused, Err(crate::product_store::StoreError::Conflict(ref reason))
+            if reason == "retained snapshot invalidation control"));
+        let before_retry = self.store.validation_cache_stats();
+        check();
+        assert_eq!(self.store.validation_cache_stats(), (before_retry.0, before_retry.1 + 1));
+        eprintln!("RETAINED_SNAPSHOT_OWNER_MOVE owned={expect_owned} cold=true warm=true retry=true");
     }
     pub fn new(store: ProductStore) -> Self {
         Self { store }

@@ -863,6 +863,14 @@ impl ProductStore {
     pub(crate) fn assert_returned_snapshot_owner_move_for_test(
         load: impl FnOnce() -> Result<ProjectSnapshot>,
     ) -> Result<ProjectSnapshot> {
+        Self::observe_returned_snapshot_owner_move_for_test(load, |snapshot| snapshot)
+    }
+
+    #[cfg(test)]
+    fn observe_returned_snapshot_owner_move_for_test<T, E>(
+        load: impl FnOnce() -> std::result::Result<T, E>,
+        snapshot_of: impl FnOnce(&T) -> &ProjectSnapshot,
+    ) -> std::result::Result<T, E> {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) { SNAPSHOT_OWNER_MOVE_TEST.with(|state| state.set(None)); }
@@ -874,8 +882,24 @@ impl ProductStore {
         let _reset = Reset;
         let returned = load()?;
         let before = SNAPSHOT_OWNER_MOVE_TEST.with(|state| state.get().flatten()).unwrap();
-        assert!(before == SnapshotOwnerMoveTest::of(&returned), "validated owner was not moved");
+        assert!(before == SnapshotOwnerMoveTest::of(snapshot_of(&returned)), "validated owner was not moved");
         Ok(returned)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_returned_snapshot_pair_owner_move_for_test<E>(
+        load: impl FnOnce() -> std::result::Result<(ProjectSnapshot, Option<scope::ValidatedOwnedSnapshot>), E>,
+    ) -> std::result::Result<(ProjectSnapshot, Option<scope::ValidatedOwnedSnapshot>), E> {
+        let pair = Self::observe_returned_snapshot_owner_move_for_test(load, |pair| &pair.0)?;
+        if let Some(retained) = &pair.1 {
+            let returned_owner = SnapshotOwnerMoveTest::of(&pair.0);
+            let retained_owner = SnapshotOwnerMoveTest::of(retained.snapshot());
+            assert!(returned_owner.magic != retained_owner.magic
+                && returned_owner.programs != retained_owner.programs,
+                "retained validated pair must own its independent snapshot");
+            assert!(retained.belongs_to(&pair.0));
+        }
+        Ok(pair)
     }
 
     #[cfg(test)]
@@ -921,6 +945,20 @@ impl ProductStore {
 
     fn load_current(&self) -> Result<ProjectSnapshot> {
         self.load_current_with_archive(false, |_, _| Ok(()), |snapshot, ()| snapshot)
+    }
+    pub(crate) fn load_with_retained_snapshot(
+        &self,
+    ) -> Result<(ProjectSnapshot, Option<scope::ValidatedOwnedSnapshot>)> {
+        let result = self.load_current_with_archive(true, |snapshot, archive| {
+            self.require_upgrade_complete(snapshot)?;
+            // Keep minting the validated pair while its original borrowed
+            // archive is live. Only the separate caller-owned DTO is moved.
+            Ok(archive.map(|archive| archive.retain_snapshot()))
+        }, |snapshot, retained| (snapshot, retained));
+        if result.is_err() {
+            self.clear_validation_cache();
+        }
+        result
     }
     pub(crate) fn with_verified_snapshot<T, E>(
         &self,
