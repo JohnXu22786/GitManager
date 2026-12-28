@@ -1,11 +1,11 @@
 //! Actual durable writer allocation refusals on the original verified change.
 use crate::product_alloc::{observe_writer_growths_for_test, AllocationContext, AllocationFailure, AllocationFailureKind, AllocationSite};
 use crate::product_decisions::{DecisionEngine, DecisionError, VerifiedChange};
-use crate::product_contract::{CompatibilityReport, DecisionStatus, Digest, Id, RecordRef, SemanticKey, Type};
+use crate::product_contract::{CompatibilityReport, DataValue, DecisionStatus, Digest, Expr, Id, RecordRef, SemanticKey, SortKey, Type};
 use crate::product_runtime::LocalRuntime;
 use crate::product_store::{scope::{OwnedAdoptionV2, OwnedCompositionV2,
     CommonFactCertificate, OwnedAuxiliary, OwnedCommonStatement, OwnedImplementationCorrespondenceV2,
-    OwnedLayerV2, OwnedSpanEdit, OwnedSpanEndpoint, OwnedStatementKind, OwnedStructuralChange,
+    OwnedLayerV2, OwnedProjectionDestination, OwnedProjectionRecipe, OwnedSpanEdit, OwnedSpanEndpoint, OwnedStatementKind, OwnedStructuralChange,
     OwnedWriter, ScopePopulation},
     PointerCodecFailure, ProductStore, ProjectSnapshot, StoreError};
 use std::{ffi::OsString, mem::size_of, num::NonZeroUsize, path::Path};
@@ -81,6 +81,113 @@ fn type_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, value: &Type) {
         Type::Boolean | Type::Integer | Type::Text | Type::Date => {}
     }
 }
+fn data_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, data: &DataValue) {
+    match data {
+        DataValue::Null | DataValue::Boolean { .. } | DataValue::Integer { .. } | DataValue::Date { .. } => {}
+        DataValue::Text { value } => string(shape, format!("{prefix}.text"), value.len()),
+        DataValue::Reference { entity, record } => {
+            string(shape, format!("{prefix}.entity"), entity.len());
+            string(shape, format!("{prefix}.record"), record.len());
+        }
+        DataValue::List { item_type, items } => {
+            type_shape(shape, &format!("{prefix}.item_type"), item_type);
+            vector::<DataValue>(shape, format!("{prefix}.values"), items.len());
+            for item in items { data_shape(shape, prefix, item); }
+        }
+    }
+}
+fn expr_box_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, expr: &Expr) {
+    expr_shape(shape, prefix, expr);
+    shape.push(ExpectedGrowth { label: format!("{prefix}.expr.box"), site: AllocationSite::Box,
+        bytes: size_of::<Expr>() });
+}
+fn expr_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, expr: &Expr) {
+    let label = |suffix: &str| format!("{prefix}.expr.{suffix}");
+    match expr {
+        Expr::Literal { value_type, value } => {
+            type_shape(shape, &label("literal.type"), value_type);
+            data_shape(shape, &label("literal.data"), value);
+        }
+        Expr::Variable { name } => string(shape, label("variable"), name.len()),
+        Expr::Field { record, field } => {
+            expr_box_shape(shape, prefix, record);
+            string(shape, label("field"), field.len());
+        }
+        Expr::State { state } => string(shape, label("state"), state.len()),
+        Expr::Today => {}
+        Expr::Query { entity, binding, predicate, sort, .. } => {
+            string(shape, label("query.entity"), entity.len());
+            string(shape, label("query.binding"), binding.len());
+            expr_box_shape(shape, prefix, predicate);
+            vector::<SortKey>(shape, label("query.sort"), sort.len());
+            for key in sort { expr_shape(shape, prefix, &key.value); }
+        }
+        Expr::Filter { items, binding, predicate } | Expr::Any { items, binding, predicate }
+            | Expr::All { items, binding, predicate } => {
+            expr_box_shape(shape, prefix, items);
+            string(shape, label("binding"), binding.len());
+            expr_box_shape(shape, prefix, predicate);
+        }
+        Expr::Map { items, binding, value } => {
+            expr_box_shape(shape, prefix, items);
+            string(shape, label("binding"), binding.len());
+            expr_box_shape(shape, prefix, value);
+        }
+        Expr::Count { items } | Expr::Sum { items } => expr_box_shape(shape, prefix, items),
+        Expr::Contains { items, value } => {
+            expr_box_shape(shape, prefix, items);
+            expr_box_shape(shape, prefix, value);
+        }
+        Expr::Equal { left, right } | Expr::Less { left, right } | Expr::Add { left, right }
+            | Expr::Subtract { left, right } | Expr::Concat { left, right } => {
+            expr_box_shape(shape, prefix, left);
+            expr_box_shape(shape, prefix, right);
+        }
+        Expr::TextContains { text, search } => {
+            expr_box_shape(shape, prefix, text);
+            expr_box_shape(shape, prefix, search);
+        }
+        Expr::Lower { value } | Expr::Not { value } => expr_box_shape(shape, prefix, value),
+        Expr::And { values } | Expr::Or { values } => {
+            vector::<Expr>(shape, label("values.vector"), values.len());
+            for value in values { expr_shape(shape, prefix, value); }
+        }
+        Expr::If { condition, then_value, else_value } => {
+            expr_box_shape(shape, prefix, condition);
+            expr_box_shape(shape, prefix, then_value);
+            expr_box_shape(shape, prefix, else_value);
+        }
+        Expr::Coalesce { value, fallback } => {
+            expr_box_shape(shape, prefix, value);
+            expr_box_shape(shape, prefix, fallback);
+        }
+        Expr::DateAdd { date, days } => {
+            expr_box_shape(shape, prefix, date);
+            expr_box_shape(shape, prefix, days);
+        }
+        Expr::DateDifference { later, earlier } => {
+            expr_box_shape(shape, prefix, later);
+            expr_box_shape(shape, prefix, earlier);
+        }
+    }
+}
+fn projection_shape(shape: &mut Vec<ExpectedGrowth>, recipe: &OwnedProjectionRecipe) {
+    string(shape, "layer.projection.location".into(), recipe.location.len());
+    match &recipe.destination {
+        OwnedProjectionDestination::ViewColumn { view, column } => {
+            string(shape, "layer.projection.view".into(), view.len());
+            string(shape, "layer.projection.column".into(), column.len());
+        }
+        OwnedProjectionDestination::RootCount { observable, .. } =>
+            string(shape, "layer.projection.observable".into(), observable.len()),
+    }
+    string(shape, "layer.projection.binding".into(), recipe.binding.len());
+    type_shape(shape, "layer.projection.value_type", &recipe.value_type);
+    type_shape(shape, "layer.projection.host_type", &recipe.host_value_type);
+    if let Some(value) = &recipe.absent_value { data_shape(shape, "layer.projection.absent", value); }
+    if let Some(expr) = &recipe.baseline { expr_shape(shape, "layer.projection.baseline", expr); }
+    expr_shape(shape, "layer.projection.candidate", &recipe.candidate);
+}
 fn endpoint_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, endpoint: &OwnedSpanEndpoint) {
     string(shape, format!("{prefix}.source"), endpoint.source.as_str().len());
     string(shape, format!("{prefix}.action"), endpoint.action.len());
@@ -119,6 +226,11 @@ fn layer_shape(shape: &mut Vec<ExpectedGrowth>, layer: &OwnedLayerV2) {
     string(shape, "layer.request.sources.after".into(), sources.after.as_str().len());
     string(shape, "layer.request.sources.root_entity".into(), sources.root_entity.len());
     edits_shape(shape, "layer.request.sources.edits", &sources.edits);
+    let lifecycle = &request.inventory.lifecycle;
+    string(shape, "layer.lifecycle.entity".into(), lifecycle.entity.len());
+    expr_shape(shape, "layer.lifecycle.before", &lifecycle.before);
+    expr_shape(shape, "layer.lifecycle.after", &lifecycle.after);
+    string(shape, "layer.lifecycle.meaning".into(), lifecycle.meaning.len());
     vector::<OwnedAuxiliary>(shape, "layer.request.auxiliary.vector".into(), request.auxiliary.len());
     for aux in &request.auxiliary {
         string(shape, "layer.request.auxiliary.entity".into(), aux.entity.len());
@@ -165,6 +277,8 @@ fn layer_shape(shape: &mut Vec<ExpectedGrowth>, layer: &OwnedLayerV2) {
         string(shape, "layer.certificate.rule".into(), cert.rule.len());
         string(shape, "layer.certificate.identity".into(), cert.identity.as_str().len());
     }
+    vector::<OwnedProjectionRecipe>(shape, "layer.projections.vector".into(), inventory.projections.len());
+    for recipe in &inventory.projections { projection_shape(shape, recipe); }
     vector::<String>(shape, "layer.outcomes.vector".into(), inventory.outcome_comparison.len());
     for outcome in &inventory.outcome_comparison { string(shape, "layer.outcome".into(), outcome.len()); }
 }
@@ -333,6 +447,21 @@ fn assert_receipts(original: &ProjectSnapshot, committed: &ProjectSnapshot, chan
             installed.inventory.certificates.len(), installed.inventory.outcome_comparison.len(),
             endpoints.iter().filter(|e| e.root.is_some()).count(),
             endpoints.iter().filter(|e| !e.list_path.is_empty()).count());
+        let projections = &installed.inventory.projections;
+        let mut expr_growths = Vec::new();
+        expr_shape(&mut expr_growths, "before", &request.inventory.lifecycle.before);
+        expr_shape(&mut expr_growths, "after", &request.inventory.lifecycle.after);
+        for recipe in projections { projection_shape(&mut expr_growths, recipe); }
+        eprintln!("WRITER_LAYER_EXPR projections={} view={} root_count={} host_optional={} absent={} baseline={} expr_boxes={} type_boxes={} expr_vectors={} text_literals={}",
+            projections.len(), projections.iter().filter(|r| matches!(&r.destination, OwnedProjectionDestination::ViewColumn { .. })).count(),
+            projections.iter().filter(|r| matches!(&r.destination, OwnedProjectionDestination::RootCount { .. })).count(),
+            projections.iter().filter(|r| matches!(&r.host_value_type, Type::Optional { .. })).count(),
+            projections.iter().filter(|r| r.absent_value.is_some()).count(),
+            projections.iter().filter(|r| r.baseline.is_some()).count(),
+            expr_growths.iter().filter(|g| g.label.ends_with(".expr.box")).count(),
+            expr_growths.iter().filter(|g| g.site == AllocationSite::Box && !g.label.ends_with(".expr.box")).count(),
+            expr_growths.iter().filter(|g| g.label.ends_with(".expr.values.vector") || g.label.ends_with(".expr.query.sort")).count(),
+            expr_growths.iter().filter(|g| g.label.ends_with(".expr.literal.data.text")).count());
     }
     let edits: Vec<_> = stored.correspondences.iter().flat_map(|c| c.sources.edits.iter()).collect();
     let endpoints: Vec<_> = edits.iter().flat_map(|edit| [&edit.before, &edit.after]).collect();
@@ -406,11 +535,14 @@ fn run_writer_allocation_controls(
         }
         let labels: &[&str] = match route {
             "choice_record" => &["manifest.layers.vector", "manifest.operation",
-                "layer.request.sources.edits.vector", "layer.request.auxiliary.vector",
-                "layer.structure.writers.vector", "layer.certificates.vector", "layer.outcome"],
+                "layer.request.sources.edits.vector", "layer.lifecycle.before.expr.box",
+                "layer.request.auxiliary.vector", "layer.structure.writers.vector", "layer.certificates.vector",
+                "layer.projections.vector", "layer.projection.host_type.box", "layer.outcome"],
             "choice_activate" => &["layer.structure.edits.before.root.type.entity",
                 "layer.structure.common.before", "layer.structure.writer.field",
                 "layer.structure.changes.vector", "layer.certificate.identity",
+                "layer.projection.candidate.expr.box", "layer.projection.candidate.expr.values.vector",
+                "layer.projection.candidate.expr.literal.data.text",
                 "new.decisions.vector", "new.compat.records.vector",
                 "new.compat.records.id", "new.compat.fields.vector", "new.compat.fields.entity",
                 "new.adoptions.append"],

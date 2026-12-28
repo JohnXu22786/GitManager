@@ -73,7 +73,7 @@ impl OwnedLayerV2 {
         identity("owned-scope-layer/2", self)
     }
     // The actual new layer owner uses the existing writer domain for the
-    // closed fields. Basis, lifecycle proof and open projection/phase/value
+    // closed fields. Basis, lifecycle proof and open phase/value
     // families deliberately retain their original ownership.
     pub(super) fn clone_for_owned_writer(&self, cx: &mut crate::product_alloc::AllocationContext) -> Result<Self> {
         Ok(Self {
@@ -94,7 +94,7 @@ impl OwnedLayerV2 {
                         identity: certificate.identity.try_copy_with(cx)?,
                     })
                 })?,
-                projections: self.inventory.projections.clone(),
+                projections: writer_copy_vec(&self.inventory.projections, cx, writer_copy_projection)?,
                 phases: self.inventory.phases.clone(),
                 captured: self.inventory.captured.clone(),
                 outcome_comparison: writer_copy_vec(&self.inventory.outcome_comparison, cx,
@@ -262,8 +262,12 @@ fn writer_copy_preview_request(request: &OwnedPreviewRequest, cx: &mut crate::pr
         inventory: CommonFactInventoryRequest {
             snapshot: request.inventory.snapshot.try_copy_with(cx)?,
             sources: writer_copy_source_request(&request.inventory.sources, cx)?,
-            // Lifecycle suggestions still own arbitrary Expr trees.
-            lifecycle: request.inventory.lifecycle.clone(),
+            lifecycle: CommonFactLifecycleSuggestion {
+                entity: writer_copy_string(&request.inventory.lifecycle.entity, cx)?,
+                before: writer_copy_expr(&request.inventory.lifecycle.before, cx)?,
+                after: writer_copy_expr(&request.inventory.lifecycle.after, cx)?,
+                meaning: writer_copy_string(&request.inventory.lifecycle.meaning, cx)?,
+            },
         },
         auxiliary: writer_copy_vec(&request.auxiliary, cx, |auxiliary, cx| {
             Ok(OwnedAuxiliary {
@@ -282,6 +286,146 @@ fn writer_copy_preview_request(request: &OwnedPreviewRequest, cx: &mut crate::pr
         operations: request.operations.clone(),
         availability: request.availability.clone(),
         purpose: writer_copy_string(&request.purpose, cx)?,
+    })
+}
+
+// Direct copies of already validated/regenerated bounded layer expressions.
+// Each Box and Vec is the actual destination owner, never a serialization or
+// preflight allocation. The existing source validation remains authoritative.
+fn writer_copy_expr_box(value: &Expr, cx: &mut crate::product_alloc::AllocationContext) -> Result<Box<Expr>> {
+    Ok(crate::product_alloc::try_box(writer_copy_expr(value, cx)?, cx)?)
+}
+
+fn writer_copy_expr(value: &Expr, cx: &mut crate::product_alloc::AllocationContext) -> Result<Expr> {
+    Ok(match value {
+        Expr::Literal { value_type, value } => Expr::Literal {
+            value_type: crate::product_contract::try_clone_type_with(value_type, cx)?,
+            value: crate::product_contract::try_clone_data_value_with(value, cx)?,
+        },
+        Expr::Variable { name } => Expr::Variable { name: writer_copy_string(name, cx)? },
+        Expr::Field { record, field } => Expr::Field {
+            record: writer_copy_expr_box(record, cx)?,
+            field: writer_copy_string(field, cx)?,
+        },
+        Expr::State { state } => Expr::State { state: writer_copy_string(state, cx)? },
+        Expr::Today => Expr::Today,
+        Expr::Query { entity, binding, predicate, sort, limit, include_archived } => Expr::Query {
+            entity: writer_copy_string(entity, cx)?,
+            binding: writer_copy_string(binding, cx)?,
+            predicate: writer_copy_expr_box(predicate, cx)?,
+            sort: writer_copy_vec(sort, cx, |key, cx| Ok(SortKey {
+                value: writer_copy_expr(&key.value, cx)?,
+                descending: key.descending,
+            }))?,
+            limit: *limit,
+            include_archived: *include_archived,
+        },
+        Expr::Filter { items, binding, predicate } => Expr::Filter {
+            items: writer_copy_expr_box(items, cx)?,
+            binding: writer_copy_string(binding, cx)?,
+            predicate: writer_copy_expr_box(predicate, cx)?,
+        },
+        Expr::Any { items, binding, predicate } => Expr::Any {
+            items: writer_copy_expr_box(items, cx)?,
+            binding: writer_copy_string(binding, cx)?,
+            predicate: writer_copy_expr_box(predicate, cx)?,
+        },
+        Expr::All { items, binding, predicate } => Expr::All {
+            items: writer_copy_expr_box(items, cx)?,
+            binding: writer_copy_string(binding, cx)?,
+            predicate: writer_copy_expr_box(predicate, cx)?,
+        },
+        Expr::Map { items, binding, value } => Expr::Map {
+            items: writer_copy_expr_box(items, cx)?,
+            binding: writer_copy_string(binding, cx)?,
+            value: writer_copy_expr_box(value, cx)?,
+        },
+        Expr::Count { items } => Expr::Count {
+            items: writer_copy_expr_box(items, cx)?,
+        },
+        Expr::Sum { items } => Expr::Sum {
+            items: writer_copy_expr_box(items, cx)?,
+        },
+        Expr::Contains { items, value } => Expr::Contains {
+            items: writer_copy_expr_box(items, cx)?,
+            value: writer_copy_expr_box(value, cx)?,
+        },
+        Expr::Equal { left, right } => Expr::Equal {
+            left: writer_copy_expr_box(left, cx)?,
+            right: writer_copy_expr_box(right, cx)?,
+        },
+        Expr::Less { left, right } => Expr::Less {
+            left: writer_copy_expr_box(left, cx)?,
+            right: writer_copy_expr_box(right, cx)?,
+        },
+        Expr::Add { left, right } => Expr::Add {
+            left: writer_copy_expr_box(left, cx)?,
+            right: writer_copy_expr_box(right, cx)?,
+        },
+        Expr::Subtract { left, right } => Expr::Subtract {
+            left: writer_copy_expr_box(left, cx)?,
+            right: writer_copy_expr_box(right, cx)?,
+        },
+        Expr::Concat { left, right } => Expr::Concat {
+            left: writer_copy_expr_box(left, cx)?,
+            right: writer_copy_expr_box(right, cx)?,
+        },
+        Expr::TextContains { text, search } => Expr::TextContains {
+            text: writer_copy_expr_box(text, cx)?,
+            search: writer_copy_expr_box(search, cx)?,
+        },
+        Expr::Lower { value } => Expr::Lower {
+            value: writer_copy_expr_box(value, cx)?,
+        },
+        Expr::Not { value } => Expr::Not {
+            value: writer_copy_expr_box(value, cx)?,
+        },
+        Expr::If { condition, then_value, else_value } => Expr::If {
+            condition: writer_copy_expr_box(condition, cx)?,
+            then_value: writer_copy_expr_box(then_value, cx)?,
+            else_value: writer_copy_expr_box(else_value, cx)?,
+        },
+        Expr::Coalesce { value, fallback } => Expr::Coalesce {
+            value: writer_copy_expr_box(value, cx)?,
+            fallback: writer_copy_expr_box(fallback, cx)?,
+        },
+        Expr::DateAdd { date, days } => Expr::DateAdd {
+            date: writer_copy_expr_box(date, cx)?,
+            days: writer_copy_expr_box(days, cx)?,
+        },
+        Expr::DateDifference { later, earlier } => Expr::DateDifference {
+            later: writer_copy_expr_box(later, cx)?,
+            earlier: writer_copy_expr_box(earlier, cx)?,
+        },
+        Expr::And { values } => Expr::And {
+            values: writer_copy_vec(values, cx, writer_copy_expr)?,
+        },
+        Expr::Or { values } => Expr::Or {
+            values: writer_copy_vec(values, cx, writer_copy_expr)?,
+        },
+    })
+}
+
+fn writer_copy_projection(recipe: &OwnedProjectionRecipe, cx: &mut crate::product_alloc::AllocationContext) -> Result<OwnedProjectionRecipe> {
+    Ok(OwnedProjectionRecipe {
+        location: writer_copy_string(&recipe.location, cx)?,
+        destination: match &recipe.destination {
+            OwnedProjectionDestination::ViewColumn { view, column } => OwnedProjectionDestination::ViewColumn {
+                view: writer_copy_string(view, cx)?,
+                column: writer_copy_string(column, cx)?,
+            },
+            OwnedProjectionDestination::RootCount { observable, include_archived } => OwnedProjectionDestination::RootCount {
+                observable: writer_copy_string(observable, cx)?,
+                include_archived: *include_archived,
+            },
+        },
+        binding: writer_copy_string(&recipe.binding, cx)?,
+        value_type: crate::product_contract::try_clone_type_with(&recipe.value_type, cx)?,
+        host_value_type: crate::product_contract::try_clone_type_with(&recipe.host_value_type, cx)?,
+        absent_value: recipe.absent_value.as_ref().map(|value| crate::product_contract::try_clone_data_value_with(value, cx)).transpose()?,
+        baseline: recipe.baseline.as_ref().map(|expr| writer_copy_expr(expr, cx)).transpose()?,
+        candidate: writer_copy_expr(&recipe.candidate, cx)?,
+        capture_required: recipe.capture_required,
     })
 }
 
@@ -501,4 +645,82 @@ pub(super) fn adoption_request(
 /// initializer or first-entry adoption request.
 pub(super) fn transition_request(plan: &AdoptionPlan, graph: &DecisionGraph, manifest: &OwnedCompositionV2) -> Result<Digest> {
     identity("owned-transition-recording/2", &(plan, graph, manifest))
+}
+
+#[cfg(test)]
+mod writer_expr_copy_tests {
+    use super::*;
+    use crate::product_alloc::{observe_writer_growths_for_test, AllocationContext, AllocationFailure,
+        AllocationFailureKind, AllocationSite};
+    use std::num::NonZeroUsize;
+
+    // Direct helper coverage only. These heterogeneous syntax values are not
+    // claimed to form a valid producer request or an admitted expression.
+    #[test]
+    fn writer_expr_copy_all_variants_and_each_reached_growth() {
+        fn child() -> Box<Expr> { Box::new(Expr::Variable { name: "child".into() }) }
+        let tree = Expr::And { values: vec![
+            Expr::Literal {
+                value_type: Type::List { item: Box::new(Type::Optional { item: Box::new(Type::Reference { entity: "entity".into() }) }) },
+                value: DataValue::List {
+                    item_type: Type::Optional { item: Box::new(Type::Reference { entity: "entity".into() }) },
+                    items: vec![DataValue::Reference { entity: "entity".into(), record: "record".into() }, DataValue::Null],
+                },
+            },
+            Expr::Literal { value_type: Type::Text, value: DataValue::Text { value: "text".into() } },
+            Expr::Literal { value_type: Type::Boolean, value: DataValue::Boolean { value: true } },
+            Expr::Literal { value_type: Type::Integer, value: DataValue::Integer { value: 7 } },
+            Expr::Literal { value_type: Type::Date, value: DataValue::Date { days: -3 } },
+            Expr::Variable { name: "v".into() },
+            Expr::Field { record: child(), field: "field".into() },
+            Expr::State { state: "state".into() },
+            Expr::Today,
+            Expr::Query { entity: "entity".into(), binding: "binding".into(), predicate: child(),
+                sort: vec![SortKey { value: Expr::Not { value: child() }, descending: true },
+                    SortKey { value: Expr::Today, descending: false }], limit: 4, include_archived: true },
+            Expr::Filter { items: child(), binding: "b".into(), predicate: child() },
+            Expr::Map { items: child(), binding: "b".into(), value: child() },
+            Expr::Count { items: child() },
+            Expr::Any { items: child(), binding: "b".into(), predicate: child() },
+            Expr::All { items: child(), binding: "b".into(), predicate: child() },
+            Expr::Sum { items: child() },
+            Expr::Contains { items: child(), value: child() },
+            Expr::Equal { left: child(), right: child() },
+            Expr::Less { left: child(), right: child() },
+            Expr::Add { left: child(), right: child() },
+            Expr::Subtract { left: child(), right: child() },
+            Expr::Concat { left: child(), right: child() },
+            Expr::TextContains { text: child(), search: child() },
+            Expr::Lower { value: child() },
+            Expr::Or { values: vec![Expr::Today, Expr::Not { value: child() }] },
+            Expr::Not { value: child() },
+            Expr::If { condition: child(), then_value: child(), else_value: child() },
+            Expr::Coalesce { value: child(), fallback: child() },
+            Expr::DateAdd { date: child(), days: child() },
+            Expr::DateDifference { later: child(), earlier: child() },
+        ] };
+        let before = tree.clone();
+        let mut fresh = AllocationContext::new();
+        let (copied, trace) = observe_writer_growths_for_test(&mut fresh, |cx| writer_copy_expr(&tree, cx));
+        assert_eq!(copied.unwrap(), before);
+        assert_eq!(tree, before);
+        assert_eq!(fresh.growth_requests(), trace.len());
+        assert!(trace.iter().any(|(site, _)| *site == AllocationSite::Box));
+        assert!(trace.iter().any(|(site, _)| *site == AllocationSite::Vector));
+        assert!(trace.iter().any(|(site, _)| *site == AllocationSite::String));
+        for (index, &(site, bytes)) in trace.iter().enumerate() {
+            let ordinal = index + 1;
+            let expected = AllocationFailure { kind: AllocationFailureKind::Injected, site, requested_bytes: Some(bytes) };
+            let mut refusal = AllocationContext::fail_nth_growth(NonZeroUsize::new(ordinal).unwrap(), false);
+            assert!(matches!(writer_copy_expr(&tree, &mut refusal),
+                Err(StoreError::PointerCodec(crate::product_store::PointerCodecFailure::Allocation(actual))) if actual == expected));
+            assert_eq!(refusal.first_failure(), Some(expected));
+            assert_eq!(refusal.growth_requests(), ordinal);
+            assert_eq!(tree, before);
+            assert_eq!(writer_copy_expr(&tree, &mut refusal).unwrap(), before);
+            assert_eq!(refusal.growth_requests(), ordinal + trace.len());
+            assert_eq!(tree, before);
+        }
+        eprintln!("WRITER_EXPR_HELPER all_variants=true growths={} each_refusal_retry=true", trace.len());
+    }
 }
