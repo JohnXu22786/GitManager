@@ -1,6 +1,8 @@
 //! Fresh synthetic acceptance. No native GUI/operator evidence is claimed.
 #[path = "fixtures/common_fact/mod.rs"] mod common;
 #[path = "fixtures/owned_recovery/mod.rs"] mod fixture;
+#[path = "fixtures/common_fact/writer_allocations.rs"]
+mod writer_allocations;
 #[path = "../src/product_alloc.rs"] mod product_alloc;
 #[path = "../src/product_json.rs"] mod product_json;
 #[path = "../src/product_app.rs"] mod product_app;
@@ -431,6 +433,12 @@ struct OrdinaryPrefixFixture {
     pointer: Vec<u8>,
 }
 fn ordinary_prefix_history_fixture(mode: OrdinaryPrefixHistory) -> OrdinaryPrefixFixture {
+    ordinary_prefix_history_fixture_with_writer_controls(mode, false)
+}
+
+fn ordinary_prefix_history_fixture_with_writer_controls(
+    mode: OrdinaryPrefixHistory, writer_controls: bool,
+) -> OrdinaryPrefixFixture {
     let (dir, store, a, b) = archive_policy_small_basis();
     let initial = archive_policy_adopt_small(&store, &a, &b, false);
     let layer = initial.owned_scope().unwrap().layers.keys().next().unwrap().clone();
@@ -450,7 +458,12 @@ fn ordinary_prefix_history_fixture(mode: OrdinaryPrefixHistory) -> OrdinaryPrefi
         assert_eq!(report.disposition, CheckDisposition::Ready);
         let change = engine(&store).prepare_owned_implementation_evolution(&store, prepared,
             "prefix-evolution").unwrap();
-        let evolved = engine(&store).adopt(&store, &change).unwrap();
+        let evolved = if writer_controls {
+            writer_allocations::adopt_with_writer_allocation_controls(
+                &engine(&store), &store, &change, &dir.path().join("store"), 1, "evolution")
+        } else {
+            engine(&store).adopt(&store, &change).unwrap()
+        };
         assert_eq!(evolved.data, before_evolution.data);
         assert_eq!(evolved.decisions, initial.decisions);
     }
@@ -472,7 +485,12 @@ fn ordinary_prefix_history_fixture(mode: OrdinaryPrefixHistory) -> OrdinaryPrefi
         let change = engine(&store).prepare_owned_withdrawal(&store, prepared,
             &["owned-policy".into()], "prefix-withdrawal").unwrap();
         assert_eq!(store.load().unwrap(), before_withdrawal);
-        let withdrawn = engine(&store).adopt(&store, &change).unwrap();
+        let withdrawn = if writer_controls {
+            writer_allocations::adopt_with_writer_allocation_controls(
+                &engine(&store), &store, &change, &dir.path().join("store"), 2, "withdrawal")
+        } else {
+            engine(&store).adopt(&store, &change).unwrap()
+        };
         assert_eq!(withdrawn.data, before_withdrawal.data);
     }
     if matches!(mode, OrdinaryPrefixHistory::MiddleZero) {
@@ -564,6 +582,14 @@ fn historical_initial_loan_genuine_middle_events() {
 #[test]
 fn combined_transition_reuse_genuine_route() {
     let fixture = ordinary_prefix_history_fixture(OrdinaryPrefixHistory::ThreeZero);
+    fixture.current.assert_combined_transition_reuse_for_test(false);
+    assert_eq!(fixture.store.load().unwrap(), fixture.current);
+    assert_eq!(std::fs::read(fixture.dir.path().join("store/CURRENT")).unwrap(), fixture.pointer);
+}
+
+#[test]
+fn owned_writer_allocations_real_transition_routes() {
+    let fixture = ordinary_prefix_history_fixture_with_writer_controls(OrdinaryPrefixHistory::ThreeZero, true);
     fixture.current.assert_combined_transition_reuse_for_test(false);
     assert_eq!(fixture.store.load().unwrap(), fixture.current);
     assert_eq!(std::fs::read(fixture.dir.path().join("store/CURRENT")).unwrap(), fixture.pointer);

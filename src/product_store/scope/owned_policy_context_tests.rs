@@ -258,6 +258,7 @@ impl ProductStore {
             },
             |_| panic!("new operation must reach the locked callback, not retry"),
             &mut None,
+            &mut crate::product_alloc::AllocationContext::new(),
             None,
         );
         assert!(reached, "the actual locked adoption callback must be reached");

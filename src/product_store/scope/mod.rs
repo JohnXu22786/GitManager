@@ -283,13 +283,15 @@ impl ProjectSnapshot {
     // owners directly instead of cloning old data/graph and discarding them.
     fn clone_for_owned_writer(
         &self, data: &DataSnapshot, active_revision: &Digest, decisions: &DecisionGraph,
-    ) -> Self {
-        Self {
-            magic: self.magic.clone(),
+        writer_allocations: &mut crate::product_alloc::AllocationContext,
+    ) -> Result<Self> {
+        Ok(Self {
+            magic: crate::product_alloc::try_copy_str(&self.magic, writer_allocations,
+                crate::product_alloc::AllocationSite::String)?,
             version: self.version,
             revision: self.revision,
             programs: self.programs.clone(),
-            active_revision: active_revision.clone(),
+            active_revision: active_revision.try_copy_with(writer_allocations)?,
             data: data.clone(),
             session: self.session.clone(),
             clock_day: self.clock_day,
@@ -298,7 +300,7 @@ impl ProjectSnapshot {
             operations: self.operations.clone(),
             artifacts: self.artifacts.clone(),
             scope: self.scope.clone(),
-        }
+        })
     }
 }
 
@@ -335,7 +337,9 @@ impl WriterFinalOwnerTest {
         let thread = std::thread::current();
         if !matches!(thread.name(), Some(
             "two_prospectives_survive_later_work_and_exact_pending_resolution"
+            | "owned_writer_allocations_real_choice_routes"
             | "combined_transition_reuse_genuine_route"
+            | "owned_writer_allocations_real_transition_routes"
             | "actual_locked_retained_boundaries_refuse_changed_fixture_and_retry"
         )) { return None; }
         Some(Self { route, candidate: WriterFinalFieldOwners::of(candidate),
@@ -385,7 +389,9 @@ impl ScopeCandidateOwnerMoveTest {
         let thread = std::thread::current();
         if !matches!(thread.name(), Some(
             "two_prospectives_survive_later_work_and_exact_pending_resolution"
+            | "owned_writer_allocations_real_choice_routes"
             | "combined_transition_reuse_genuine_route"
+            | "owned_writer_allocations_real_transition_routes"
             | "actual_locked_retained_boundaries_refuse_changed_fixture_and_retry"
         )) { return None; }
         let (scalar, layers, compositions, rehearsals) = match scope {

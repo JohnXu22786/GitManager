@@ -282,6 +282,7 @@ impl ProductStore {
         verify: F,
         verify_retry: V,
         runtime_cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        writer_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<FaultPoint>,
     ) -> Result<ProjectSnapshot>
     where
@@ -375,7 +376,8 @@ impl ProductStore {
             OwnedChoiceMode::Activate => (fresh.initialized(), &fresh.manifest.output),
             OwnedChoiceMode::Record(_) => (&current.data, &current.active_revision),
         };
-        let mut next = current.clone_for_owned_writer(candidate_data, candidate_active, decisions);
+        let mut next = current.clone_for_owned_writer(
+            candidate_data, candidate_active, decisions, writer_allocations)?;
         #[cfg(test)]
         let final_owner = super::WriterFinalOwnerTest::capture(&current, &next, match mode {
             OwnedChoiceMode::Activate => "choice_activate",

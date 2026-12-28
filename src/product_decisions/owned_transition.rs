@@ -396,6 +396,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         store: &ProductStore,
         change: &VerifiedChange,
         context: &OwnedTransitionDecisionContext,
+        writer_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<crate::product_store::FaultPoint>,
     ) -> Result<ProjectSnapshot> {
         self.with_owned_transition(context.clone(), || {
@@ -460,6 +461,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                         .map_err(into_store_error)
                 },
                 &mut None,
+                writer_allocations,
                 #[cfg(test)]
                 fault,
             )?)
@@ -477,7 +479,8 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                 "transition fault helper requires verified transition",
             ));
         };
-        self.adopt_owned_transition(store, change, context, Some(fault))
+        self.adopt_owned_transition(store, change, context,
+            &mut crate::product_alloc::AllocationContext::new(), Some(fault))
     }
 
     #[cfg(test)]

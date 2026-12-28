@@ -622,6 +622,7 @@ fn adopt_component(
             },
             |_| panic!("not a retry"),
             &mut None,
+            &mut crate::product_alloc::AllocationContext::new(),
             None,
         )
         .unwrap();

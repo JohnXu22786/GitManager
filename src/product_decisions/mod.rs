@@ -2019,15 +2019,30 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             limits: self.limits.clone(),
         })
     }
+    #[cfg(test)]
+    pub(crate) fn adopt_with_writer_allocations_for_test(
+        &self, store: &ProductStore, change: &VerifiedChange,
+        writer_allocations: &mut crate::product_alloc::AllocationContext,
+    ) -> Result<ProjectSnapshot> {
+        match &change.authority {
+            ChangeAuthority::Owned(owned) =>
+                self.adopt_owned(store, change, owned, writer_allocations, None),
+            ChangeAuthority::OwnedTransition(context) =>
+                self.adopt_owned_transition(store, change, context, writer_allocations, None),
+            _ => Err(invalid("writer allocation helper requires verified owned authority")),
+        }
+    }
     pub fn adopt(&self, store: &ProductStore, change: &VerifiedChange) -> Result<ProjectSnapshot> {
         if let ChangeAuthority::OwnedTransition(transition) = &change.authority {
-            return self.adopt_owned_transition(store,change,transition,#[cfg(test)]None);
+            return self.adopt_owned_transition(store,change,transition,
+                &mut crate::product_alloc::AllocationContext::new(), #[cfg(test)]None);
         }
         if let ChangeAuthority::Owned(owned) = &change.authority {
             return self.adopt_owned(
                 store,
                 change,
                 owned,
+                &mut crate::product_alloc::AllocationContext::new(),
                 #[cfg(test)]
                 None,
             );

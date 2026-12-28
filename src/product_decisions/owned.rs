@@ -271,6 +271,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         store: &ProductStore,
         change: &VerifiedChange,
         owned: &OwnedDecisionContext,
+        writer_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<crate::product_store::FaultPoint>,
     ) -> Result<ProjectSnapshot> {
         self.with_owned(owned.clone(), || {
@@ -323,6 +324,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                         .map_err(|e| StoreError::Invalid(e.to_string()))
                 },
                 self.runtime.cancellation_token(),
+                writer_allocations,
                 #[cfg(test)]
                 fault,
             )?)
@@ -338,7 +340,8 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         let ChangeAuthority::Owned(owned) = &change.authority else {
             return Err(invalid("owned fault helper requires verified owned choice"));
         };
-        self.adopt_owned(store, change, owned, Some(fault))
+        self.adopt_owned(store, change, owned,
+            &mut crate::product_alloc::AllocationContext::new(), Some(fault))
     }
 }
 #[cfg(test)]

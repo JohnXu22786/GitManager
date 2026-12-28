@@ -1,6 +1,8 @@
 //! Host acceptance is synthetic here, through the production controller boundary.
 #[path = "fixtures/common_fact/mod.rs"]
 mod fixture;
+#[path = "fixtures/common_fact/writer_allocations.rs"]
+mod writer_allocations;
 #[path = "../src/product_backup.rs"]
 mod product_backup;
 #[path = "../src/product_contract.rs"]
@@ -940,6 +942,15 @@ fn distinct_historical_intentions_and_pending_terminal_history_survive_real_comm
 }
 #[test]
 fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
+    two_prospectives_fixture(false);
+}
+
+#[test]
+fn owned_writer_allocations_real_choice_routes() {
+    two_prospectives_fixture(true);
+}
+
+fn two_prospectives_fixture(writer_controls: bool) {
     let (_dir, store, a, b) = setup_operable();
     let scalar = store.load().unwrap();
     IntentArchive::new(ProductStore::open(_dir.path().join("store")).unwrap())
@@ -952,7 +963,12 @@ fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
         "record-one",
         DecisionOutcome::Deferred,
     );
-    let once = engine(&store).adopt(&store, &first).unwrap();
+    let once = if writer_controls {
+        writer_allocations::adopt_with_writer_allocation_controls(
+            &engine(&store), &store, &first, &_dir.path().join("store"), 1, "choice_record")
+    } else {
+        engine(&store).adopt(&store, &first).unwrap()
+    };
     let p2 = prepared(&store, &a, &b, "recipe-two");
     assert_ne!(p.target(), p2.target());
     let second = pending_choice(
@@ -1014,7 +1030,12 @@ fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
             "fresh-adopt",
         )
         .unwrap();
-    let after = e.adopt(&store, &change).unwrap();
+    let after = if writer_controls {
+        writer_allocations::adopt_with_writer_allocation_controls(
+            &e, &store, &change, &_dir.path().join("store"), 2, "choice_activate")
+    } else {
+        e.adopt(&store, &change).unwrap()
+    };
     assert_eq!(
         after.owned_scope().unwrap().rehearsals,
         old_state.rehearsals

@@ -719,6 +719,7 @@ impl ProductStore {
         verify: F,
         verify_retry: V,
         validated_candidate: &mut Option<ValidatedOwnedSnapshot>,
+        writer_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<FaultPoint>,
     ) -> Result<ProjectSnapshot>
     where
@@ -815,7 +816,7 @@ impl ProductStore {
             Some(&adoption.plan.retire_decisions),
         )?;
         let mut next = current.clone_for_owned_writer(
-            &current.data, &fresh.execution.manifest.output, decisions);
+            &current.data, &fresh.execution.manifest.output, decisions, writer_allocations)?;
         #[cfg(test)]
         let final_owner = super::WriterFinalOwnerTest::capture(&current, &next, "transition");
         retain(&mut next, fresh.execution.continuation.before())?;
