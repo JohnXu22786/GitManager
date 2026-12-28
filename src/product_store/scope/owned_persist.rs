@@ -1264,6 +1264,72 @@ fn graph_history(snapshot: &ProjectSnapshot) -> Result<GraphHistory> {
     }
     Ok(result)
 }
+// GraphHistory authenticates each graph identity and validates reconstructed
+// predecessors, so these decision IDs are unique. Compare exact membership and
+// cardinality without allocating two sets or cloning either set of IDs.
+fn rehearsal_witness_keys_match(
+    after_graph: &DecisionGraph,
+    born: &BTreeSet<Id>,
+    witnesses: &BTreeMap<Id, Digest>,
+) -> bool {
+    let mut count = 0;
+    let mut all_present = true;
+    for d in after_graph.decisions.iter()
+        .filter(|d| born.contains(&d.id) && d.status == DecisionStatus::Pending)
+    {
+        count += 1;
+        all_present &= witnesses.contains_key(&d.id);
+    }
+    count == witnesses.len() && all_present
+}
+
+#[cfg(test)]
+pub(crate) fn assert_rehearsal_witness_key_parity_for_test(snapshot: &ProjectSnapshot) {
+    let graphs = graph_history(snapshot).unwrap();
+    let state = snapshot.owned_scope().unwrap();
+    let mut checked = 0;
+    for proof in state.rehearsals.values() {
+        let a = linked(snapshot, &proof.recorded_by, proof.recorded_revision).unwrap();
+        let born = &graphs.births[&a.revision];
+        let after_graph = &graphs.after[&a.revision];
+        let oracle = |witnesses: &BTreeMap<Id, Digest>| {
+            let expected: BTreeSet<_> = after_graph.decisions.iter()
+                .filter(|d| born.contains(&d.id) && d.status == DecisionStatus::Pending)
+                .map(|d| d.id.clone()).collect();
+            witnesses.keys().cloned().collect::<BTreeSet<_>>() == expected
+        };
+        let check = |witnesses: &BTreeMap<Id, Digest>, expected| {
+            assert_eq!(oracle(witnesses), expected);
+            assert_eq!(rehearsal_witness_keys_match(after_graph, born, witnesses), expected);
+        };
+        check(&proof.witnesses, true);
+        let (id, digest) = proof.witnesses.iter().next().unwrap();
+        let foreign = "foreign-rehearsal-witness-control".to_owned();
+        assert!(!after_graph.decisions.iter().any(|d| d.id == foreign));
+        let mut missing = proof.witnesses.clone();
+        assert!(missing.remove(id).is_some());
+        check(&missing, false);
+        let mut replacement = missing;
+        assert!(replacement.insert(foreign.clone(), digest.clone()).is_none());
+        assert_eq!(replacement.len(), proof.witnesses.len());
+        check(&replacement, false);
+        let mut extra = proof.witnesses.clone();
+        assert!(extra.insert(foreign, digest.clone()).is_none());
+        check(&extra, false);
+        let mut wrong_digest = proof.witnesses.clone();
+        let different = Digest::from_owned_lower_hex(
+            if digest.as_str().bytes().all(|b| b == b'0') { "1" } else { "0" }.repeat(64)
+        ).unwrap();
+        assert_ne!(&different, digest);
+        assert_eq!(&after_graph.decisions.iter().find(|d| &d.id == id).unwrap().witness, digest);
+        wrong_digest.insert(id.clone(), different);
+        check(&wrong_digest, true);
+        assert_ne!(&wrong_digest[id], digest);
+        checked += 1;
+    }
+    assert_eq!(checked, 2);
+}
+
 // Keep the original filter order and construct the real historical vectors.
 // A miss copies nothing; growth is geometric so a long prefix is not rebuilt
 // with a per-element exact reallocation. The source slice bounds every reserve.
@@ -2980,13 +3046,7 @@ $($transition_slot)*
             .after
             .get(&a.revision)
             .ok_or_else(|| err("recording graph checkpoint missing"))?;
-        let expected: BTreeSet<_> = after_graph
-            .decisions
-            .iter()
-            .filter(|d| born.contains(&d.id) && d.status == DecisionStatus::Pending)
-            .map(|d| d.id.clone())
-            .collect();
-        if $proof.witnesses.keys().cloned().collect::<BTreeSet<_>>() != expected {
+        if !rehearsal_witness_keys_match(after_graph, born, &$proof.witnesses) {
             return Err(err(
                 "prospective witnesses differ from pending decision births",
             ));
