@@ -1198,14 +1198,16 @@ fn graph_history(snapshot: &ProjectSnapshot) -> Result<GraphHistory> {
     };
     for receipt in snapshot.adoptions.iter().rev() {
         result.after.insert(receipt.revision, graph.clone());
-        let required: BTreeSet<_> = graph
-            .decisions
-            .iter()
-            .filter(|d| d.status == DecisionStatus::Active)
-            .map(|d| d.id.clone())
-            .collect();
-        if required != receipt.plan.required_decisions.iter().cloned().collect() {
-            return Err(err("required decisions differ from the committed graph"));
+        {
+            let required: BTreeSet<_> = graph
+                .decisions
+                .iter()
+                .filter(|d| d.status == DecisionStatus::Active)
+                .map(|d| &d.id)
+                .collect();
+            if required != receipt.plan.required_decisions.iter().collect() {
+                return Err(err("required decisions differ from the committed graph"));
+            }
         }
         let mut born = BTreeSet::new();
         if graph.identity()? != receipt.plan.expected_decisions {
@@ -1402,6 +1404,117 @@ pub(crate) fn assert_protected_storage_borrowed_parity_for_test(snapshot: &Proje
     assert_eq!(duplicate_borrowed.len(), 1);
     assert_eq!(duplicate_owned.get(&(entity.to_owned(), field.to_owned())), Some(original));
     assert_eq!(duplicate_borrowed.get(&(entity, field)).copied(), Some(original));
+}
+
+#[cfg(test)]
+pub(crate) fn assert_historical_decision_keys_borrowed_parity_for_test(snapshot: &ProjectSnapshot) {
+    let graphs = graph_history(snapshot).unwrap();
+    let state = snapshot.owned_scope().unwrap();
+    let foreign = "foreign-historical-decision-control".to_owned();
+    assert!(!snapshot.decisions.decisions.iter().any(|d| d.id == foreign));
+    let active = snapshot.decisions.decisions.iter().filter(|d| d.status == DecisionStatus::Active).count();
+    let pending = snapshot.decisions.decisions.iter().filter(|d| d.status == DecisionStatus::Pending).count();
+    let retired = snapshot.decisions.decisions.iter().filter(|d| matches!(d.status, DecisionStatus::Superseded { .. })).count();
+    assert!(active > 0 && pending > 0 && retired > 0);
+
+    let mut nonempty_required = 0;
+    for receipt in &snapshot.adoptions {
+        let graph = &graphs.after[&receipt.revision];
+        let check = |ids: &[Id], expected| {
+            let old: BTreeSet<_> = graph.decisions.iter()
+                .filter(|d| d.status == DecisionStatus::Active).map(|d| d.id.clone()).collect();
+            let new: BTreeSet<_> = graph.decisions.iter()
+                .filter(|d| d.status == DecisionStatus::Active).map(|d| &d.id).collect();
+            assert_eq!(old.iter().collect::<Vec<_>>(), new.iter().copied().collect::<Vec<_>>());
+            assert_eq!(old == ids.iter().cloned().collect(), expected);
+            assert_eq!(new == ids.iter().collect(), expected);
+        };
+        let ids = &receipt.plan.required_decisions;
+        check(ids, true);
+        if let Some(id) = ids.first() {
+            nonempty_required += 1;
+            let mut duplicated = ids.clone();
+            duplicated.push(id.clone());
+            check(&duplicated, true); // Original required-set comparison deduplicates.
+            let mut missing = ids.clone();
+            missing.retain(|other| other != id);
+            check(&missing, false);
+            let mut replacement = missing;
+            replacement.push(foreign.clone());
+            check(&replacement, false);
+        }
+    }
+    assert!(nonempty_required > 0);
+
+    let mut nonempty_accepted = 0;
+    for receipt in &state.adoptions {
+        let manifest = &state.compositions[&receipt.composition];
+        if manifest.transition != ScopeTransition::Adoption { continue; }
+        let layer = &state.layers[manifest.layers.last().unwrap()];
+        let adoption = linked(snapshot, &manifest.operation, receipt.revision).unwrap();
+        let after = &graphs.after[&adoption.revision];
+        let born = &graphs.births[&adoption.revision];
+        let target = &adoption.plan.target.program_digest;
+        let ids = &receipt.decisions;
+        let check = |after: &DecisionGraph, ids: &[Id], stage| {
+            let old_actual: BTreeSet<_> = ids.iter().cloned().collect();
+            let new_actual: BTreeSet<_> = ids.iter().collect();
+            let old_expected: BTreeSet<_> = after.decisions.iter().filter(|d|
+                born.contains(&d.id) && d.status == DecisionStatus::Active && d.scope == layer.scope()
+            ).map(|d| d.id.clone()).collect();
+            let new_expected: BTreeSet<_> = after.decisions.iter().filter(|d|
+                born.contains(&d.id) && d.status == DecisionStatus::Active && d.scope == layer.scope()
+            ).map(|d| &d.id).collect();
+            assert_eq!(old_actual.iter().collect::<Vec<_>>(), new_actual.iter().copied().collect::<Vec<_>>());
+            assert_eq!(old_expected.iter().collect::<Vec<_>>(), new_expected.iter().copied().collect::<Vec<_>>());
+            // Verify the original short-circuit order, including when multiple
+            // conditions differ, before the single exterior StoreError.
+            let old_stage = if old_actual.len() != ids.len() { 1 }
+                else if old_actual != old_expected { 2 }
+                else if old_actual.iter().any(|id| !after.decisions.iter().any(|d| &d.id == id
+                    && matches!(&d.outcome, DecisionOutcome::Accept { artifact } if artifact == target))) { 3 }
+                else { 0 };
+            let new_stage = if new_actual.len() != ids.len() { 1 }
+                else if new_actual != new_expected { 2 }
+                else if new_actual.iter().any(|id| !after.decisions.iter().any(|d| &d.id == *id
+                    && matches!(&d.outcome, DecisionOutcome::Accept { artifact } if artifact == target))) { 3 }
+                else { 0 };
+            assert_eq!(old_stage, stage);
+            assert_eq!(new_stage, stage);
+        };
+        check(after, ids, 0);
+        let Some(id) = ids.first() else { continue; };
+        nonempty_accepted += 1;
+        let mut duplicated = ids.clone();
+        duplicated.push(id.clone());
+        check(after, &duplicated, 1);
+        let mut missing = ids.clone();
+        missing.retain(|other| other != id);
+        check(after, &missing, 2);
+        let mut replacement = missing;
+        replacement.push(foreign.clone());
+        check(after, &replacement, 2);
+
+        let mut wrong_scope = after.clone();
+        let decision = wrong_scope.decisions.iter_mut().find(|d| &d.id == id).unwrap();
+        assert!(decision.scope.operations.insert(foreign.clone()));
+        check(&wrong_scope, ids, 2);
+        let mut wrong_outcome = after.clone();
+        wrong_outcome.decisions.iter_mut().find(|d| &d.id == id).unwrap().outcome =
+            DecisionOutcome::KeepCurrent;
+        check(&wrong_outcome, ids, 3);
+        let mut wrong_artifact = after.clone();
+        let different = Digest::from_owned_lower_hex(
+            if target.as_str().bytes().all(|b| b == b'0') { "1" } else { "0" }.repeat(64)
+        ).unwrap();
+        wrong_artifact.decisions.iter_mut().find(|d| &d.id == id).unwrap().outcome =
+            DecisionOutcome::Accept { artifact: different };
+        check(&wrong_artifact, ids, 3);
+        check(&wrong_artifact, &duplicated, 1);
+        check(&wrong_artifact, &replacement, 2);
+    }
+    assert!(nonempty_accepted > 0);
+    eprintln!("HISTORICAL_DECISION_KEYS active={active} pending={pending} retired={retired} nonempty_required={nonempty_required} nonempty_accepted={nonempty_accepted}");
 }
 
 // Keep the original filter order and construct the real historical vectors.
@@ -2930,7 +3043,7 @@ macro_rules! reconstruct_body {
             {
                 return Err(err("initial adoption request/initializer differs"));
             }
-            let actual: BTreeSet<_> = receipt.decisions.iter().cloned().collect();
+            let actual: BTreeSet<_> = receipt.decisions.iter().collect();
             let expected: BTreeSet<_> = after
                 .decisions
                 .iter()
@@ -2939,10 +3052,10 @@ macro_rules! reconstruct_body {
                         && d.status == DecisionStatus::Active
                         && d.scope == $layer.scope()
                 })
-                .map(|d| d.id.clone())
+                .map(|d| &d.id)
                 .collect();
             if actual.len() != receipt.decisions.len() || actual != expected
-                || actual.iter().any(|id| !after.decisions.iter().any(|d| &d.id == id && matches!(&d.outcome, DecisionOutcome::Accept { artifact } if artifact == &adoption.plan.target.program_digest)))
+                || actual.iter().any(|id| !after.decisions.iter().any(|d| &d.id == *id && matches!(&d.outcome, DecisionOutcome::Accept { artifact } if artifact == &adoption.plan.target.program_digest)))
             { return Err(err("owned accepted decisions differ from exact graph births")); }
 $($initial_slot)*
             $result

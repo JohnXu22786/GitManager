@@ -1078,6 +1078,7 @@ fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
         ));
     assert_rehearsal_witness_key_parity_for_test(loaded.as_ref().unwrap());
     assert_protected_storage_borrowed_parity_for_test(loaded.as_ref().unwrap());
+    assert_historical_decision_keys_borrowed_parity_for_test(loaded.as_ref().unwrap());
     assert_eq!(loaded.unwrap(), after);
     assert_eq!(baseline_refusal, None);
     let ordinal = rehearsal_ordinal.expect("real historical rehearsal key growth");

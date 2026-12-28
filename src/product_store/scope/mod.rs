@@ -280,7 +280,7 @@ impl ValidatedOwnedArchive<'_> {
 }
 mod owned_persist;
 #[cfg(test)]
-pub(crate) use owned_persist::{assert_protected_storage_borrowed_parity_for_test, assert_rehearsal_witness_key_parity_for_test, observe_historical_receipt_growth_for_test, observe_retained_key_growths_for_test, observe_historical_composition_layers_for_test, observe_historical_basis_sources_for_test, observe_historical_rehearsal_id_growths_for_test};
+pub(crate) use owned_persist::{assert_historical_decision_keys_borrowed_parity_for_test, assert_protected_storage_borrowed_parity_for_test, assert_rehearsal_witness_key_parity_for_test, observe_historical_receipt_growth_for_test, observe_retained_key_growths_for_test, observe_historical_composition_layers_for_test, observe_historical_basis_sources_for_test, observe_historical_rehearsal_id_growths_for_test};
 pub use owned_choice::PreparedOwnedScopedChangeV2;
 pub(crate) use owned_choice::{prepare_owned, OwnedChoiceMode};
 mod owned_coverage;
