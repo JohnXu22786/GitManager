@@ -73,7 +73,7 @@ impl OwnedLayerV2 {
         identity("owned-scope-layer/2", self)
     }
     // The actual new layer owner uses the existing writer domain for the
-    // closed fields. Basis, lifecycle proof and open phase/value
+    // closed fields. Basis, lifecycle proof and open environment/value
     // families deliberately retain their original ownership.
     pub(super) fn clone_for_owned_writer(&self, cx: &mut crate::product_alloc::AllocationContext) -> Result<Self> {
         Ok(Self {
@@ -95,7 +95,7 @@ impl OwnedLayerV2 {
                     })
                 })?,
                 projections: writer_copy_vec(&self.inventory.projections, cx, writer_copy_projection)?,
-                phases: self.inventory.phases.clone(),
+                phases: writer_copy_vec(&self.inventory.phases, cx, writer_copy_action)?,
                 captured: self.inventory.captured.clone(),
                 outcome_comparison: writer_copy_vec(&self.inventory.outcome_comparison, cx,
                     |outcome, cx| writer_copy_string(outcome, cx))?,
@@ -426,6 +426,39 @@ fn writer_copy_projection(recipe: &OwnedProjectionRecipe, cx: &mut crate::produc
         baseline: recipe.baseline.as_ref().map(|expr| writer_copy_expr(expr, cx)).transpose()?,
         candidate: writer_copy_expr(&recipe.candidate, cx)?,
         capture_required: recipe.capture_required,
+    })
+}
+
+// Real derived action/phase/span copies for the new durable layer. The
+// environments/parameters remain their original BTreeMap owners.
+fn writer_copy_action(action: &CommonFactAction, cx: &mut crate::product_alloc::AllocationContext) -> Result<CommonFactAction> {
+    Ok(CommonFactAction {
+        action: writer_copy_string(&action.action, cx)?,
+        parameters: action.parameters.clone(),
+        guards: writer_copy_vec(&action.guards, cx, writer_copy_expr)?,
+        ensures: writer_copy_vec(&action.ensures, cx, writer_copy_expr)?,
+        before_identity: action.before_identity.try_copy_with(cx)?,
+        after_identity: action.after_identity.try_copy_with(cx)?,
+        phases: writer_copy_vec(&action.phases, cx, |phase, cx| {
+            Ok(CommonFactPhase {
+                kind: phase.kind,
+                edit: phase.edit.as_ref().map(|id| writer_copy_string(id, cx)).transpose()?,
+                before: writer_copy_span(&phase.before, cx)?,
+                after: writer_copy_span(&phase.after, cx)?,
+            })
+        })?,
+    })
+}
+
+fn writer_copy_span(span: &CommonFactSpan, cx: &mut crate::product_alloc::AllocationContext) -> Result<CommonFactSpan> {
+    Ok(CommonFactSpan {
+        path: writer_copy_vec(&span.path, cx, |index, _| Ok(*index))?,
+        len: span.len,
+        digest: span.digest.try_copy_with(cx)?,
+        environment: span.environment.clone(),
+        controls: writer_copy_vec(&span.controls, cx, writer_copy_expr)?,
+        previous: span.previous.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
+        next: span.next.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
     })
 }
 

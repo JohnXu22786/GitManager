@@ -4,7 +4,8 @@ use crate::product_decisions::{DecisionEngine, DecisionError, VerifiedChange};
 use crate::product_contract::{CompatibilityReport, DataValue, DecisionStatus, Digest, Expr, Id, RecordRef, SemanticKey, SortKey, Type};
 use crate::product_runtime::LocalRuntime;
 use crate::product_store::{scope::{OwnedAdoptionV2, OwnedCompositionV2,
-    CommonFactCertificate, OwnedAuxiliary, OwnedCommonStatement, OwnedImplementationCorrespondenceV2,
+    CommonFactAction, CommonFactCertificate, CommonFactPhase, CommonFactPhaseKind, CommonFactSpan,
+    OwnedAuxiliary, OwnedCommonStatement, OwnedImplementationCorrespondenceV2,
     OwnedLayerV2, OwnedProjectionDestination, OwnedProjectionRecipe, OwnedSpanEdit, OwnedSpanEndpoint, OwnedStatementKind, OwnedStructuralChange,
     OwnedWriter, ScopePopulation},
     PointerCodecFailure, ProductStore, ProjectSnapshot, StoreError};
@@ -216,6 +217,33 @@ fn records_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, records: &[Recor
         string(shape, format!("{prefix}.record"), record.record.len());
     }
 }
+fn span_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, span: &CommonFactSpan) {
+    let path_label = if span.path.len() > 1 { "nested_path" } else { "path" };
+    vector::<usize>(shape, format!("{prefix}.{path_label}"), span.path.len());
+    string(shape, format!("{prefix}.digest"), span.digest.as_str().len());
+    vector::<Expr>(shape, format!("{prefix}.controls.vector"), span.controls.len());
+    for expr in &span.controls { expr_shape(shape, &format!("{prefix}.controls"), expr); }
+    if let Some(id) = &span.previous { string(shape, format!("{prefix}.previous"), id.as_str().len()); }
+    if let Some(id) = &span.next { string(shape, format!("{prefix}.next"), id.as_str().len()); }
+}
+fn actions_shape(shape: &mut Vec<ExpectedGrowth>, actions: &[CommonFactAction]) {
+    vector::<CommonFactAction>(shape, "layer.actions.vector".into(), actions.len());
+    for action in actions {
+        string(shape, "layer.action.id".into(), action.action.len());
+        vector::<Expr>(shape, "layer.action.guards.vector".into(), action.guards.len());
+        for expr in &action.guards { expr_shape(shape, "layer.action.guards", expr); }
+        vector::<Expr>(shape, "layer.action.ensures.vector".into(), action.ensures.len());
+        for expr in &action.ensures { expr_shape(shape, "layer.action.ensures", expr); }
+        string(shape, "layer.action.before_identity".into(), action.before_identity.as_str().len());
+        string(shape, "layer.action.after_identity".into(), action.after_identity.as_str().len());
+        vector::<CommonFactPhase>(shape, "layer.action.phases.vector".into(), action.phases.len());
+        for phase in &action.phases {
+            if let Some(edit) = &phase.edit { string(shape, "layer.phase.edit".into(), edit.len()); }
+            span_shape(shape, "layer.phase.before", &phase.before);
+            span_shape(shape, "layer.phase.after", &phase.after);
+        }
+    }
+}
 fn layer_shape(shape: &mut Vec<ExpectedGrowth>, layer: &OwnedLayerV2) {
     string(shape, "layer.operation".into(), layer.operation.len());
     string(shape, "layer.candidate".into(), layer.candidate.as_str().len());
@@ -279,6 +307,7 @@ fn layer_shape(shape: &mut Vec<ExpectedGrowth>, layer: &OwnedLayerV2) {
     }
     vector::<OwnedProjectionRecipe>(shape, "layer.projections.vector".into(), inventory.projections.len());
     for recipe in &inventory.projections { projection_shape(shape, recipe); }
+    actions_shape(shape, &inventory.phases);
     vector::<String>(shape, "layer.outcomes.vector".into(), inventory.outcome_comparison.len());
     for outcome in &inventory.outcome_comparison { string(shape, "layer.outcome".into(), outcome.len()); }
 }
@@ -462,6 +491,25 @@ fn assert_receipts(original: &ProjectSnapshot, committed: &ProjectSnapshot, chan
             expr_growths.iter().filter(|g| g.site == AllocationSite::Box && !g.label.ends_with(".expr.box")).count(),
             expr_growths.iter().filter(|g| g.label.ends_with(".expr.values.vector") || g.label.ends_with(".expr.query.sort")).count(),
             expr_growths.iter().filter(|g| g.label.ends_with(".expr.literal.data.text")).count());
+        let actions = &installed.inventory.phases;
+        let phases: Vec<_> = actions.iter().flat_map(|action| action.phases.iter()).collect();
+        let spans: Vec<_> = phases.iter().flat_map(|phase| [&phase.before, &phase.after]).collect();
+        let mut phase_growths = Vec::new();
+        actions_shape(&mut phase_growths, actions);
+        eprintln!("WRITER_LAYER_PHASE actions={} guards={} ensures={} common_subtree={} common_header={} variant={} edits_some={} edits_none={} gaps={} paths={} nested_paths={} controls={} control_boxes={} control_vectors={} previous={} next={} parameter_entries={} environment_entries={}",
+            actions.len(), actions.iter().map(|a| a.guards.len()).sum::<usize>(),
+            actions.iter().map(|a| a.ensures.len()).sum::<usize>(),
+            phases.iter().filter(|p| p.kind == CommonFactPhaseKind::CommonSubtree).count(),
+            phases.iter().filter(|p| p.kind == CommonFactPhaseKind::CommonHeader).count(),
+            phases.iter().filter(|p| p.kind == CommonFactPhaseKind::Variant).count(),
+            phases.iter().filter(|p| p.edit.is_some()).count(), phases.iter().filter(|p| p.edit.is_none()).count(),
+            spans.iter().filter(|s| s.len == 0).count(), spans.iter().filter(|s| !s.path.is_empty()).count(),
+            spans.iter().filter(|s| s.path.len() > 1).count(), spans.iter().map(|s| s.controls.len()).sum::<usize>(),
+            phase_growths.iter().filter(|g| g.label.contains(".controls.") && g.label.ends_with(".expr.box")).count(),
+            phase_growths.iter().filter(|g| g.label.contains(".controls.") && (g.label.ends_with(".expr.values.vector") || g.label.ends_with(".expr.query.sort"))).count(),
+            spans.iter().filter(|s| s.previous.is_some()).count(), spans.iter().filter(|s| s.next.is_some()).count(),
+            actions.iter().map(|a| a.parameters.len()).sum::<usize>(),
+            spans.iter().map(|s| s.environment.len()).sum::<usize>());
     }
     let edits: Vec<_> = stored.correspondences.iter().flat_map(|c| c.sources.edits.iter()).collect();
     let endpoints: Vec<_> = edits.iter().flat_map(|edit| [&edit.before, &edit.after]).collect();
@@ -537,12 +585,16 @@ fn run_writer_allocation_controls(
             "choice_record" => &["manifest.layers.vector", "manifest.operation",
                 "layer.request.sources.edits.vector", "layer.lifecycle.before.expr.box",
                 "layer.request.auxiliary.vector", "layer.structure.writers.vector", "layer.certificates.vector",
-                "layer.projections.vector", "layer.projection.host_type.box", "layer.outcome"],
+                "layer.projections.vector", "layer.projection.host_type.box",
+                "layer.actions.vector", "layer.action.guards.vector", "layer.action.phases.vector",
+                "layer.phase.edit", "layer.outcome"],
             "choice_activate" => &["layer.structure.edits.before.root.type.entity",
                 "layer.structure.common.before", "layer.structure.writer.field",
                 "layer.structure.changes.vector", "layer.certificate.identity",
                 "layer.projection.candidate.expr.box", "layer.projection.candidate.expr.values.vector",
                 "layer.projection.candidate.expr.literal.data.text",
+                "layer.phase.before.nested_path", "layer.phase.before.controls.vector",
+                "layer.phase.before.controls.expr.box",
                 "new.decisions.vector", "new.compat.records.vector",
                 "new.compat.records.id", "new.compat.fields.vector", "new.compat.fields.entity",
                 "new.adoptions.append"],
