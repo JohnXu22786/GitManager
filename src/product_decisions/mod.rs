@@ -188,6 +188,18 @@ pub struct VerifiedChange {
     limits: RuntimeLimits,
 }
 impl VerifiedChange {
+    #[cfg(test)]
+    pub(crate) fn writer_adoption_inputs_for_test(
+        &self,
+    ) -> Option<(&CompatibilityReport, &DecisionGraph, bool)> {
+        match &self.authority {
+            ChangeAuthority::Owned(owned) if matches!(&owned.mode, OwnedChoiceMode::Activate) =>
+                Some((owned.prepared.writer_compatibility_for_test(), &self.decisions, true)),
+            ChangeAuthority::OwnedTransition(context) =>
+                Some((context.prepared.writer_compatibility_for_test(), &self.decisions, false)),
+            _ => None,
+        }
+    }
     pub fn report(&self) -> &CheckReport {
         &self.report
     }
@@ -2032,20 +2044,42 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             _ => Err(invalid("writer allocation helper requires verified owned authority")),
         }
     }
+    #[cfg(test)]
+    fn report_fresh_writer_growths_for_test(
+        &self, route: &str, allocations: &crate::product_alloc::AllocationContext,
+        result: &Result<ProjectSnapshot>,
+    ) {
+        if matches!(std::thread::current().name(), Some(
+            "two_prospectives_survive_later_work_and_exact_pending_resolution"
+            | "combined_transition_reuse_genuine_route"
+        )) && result.is_ok() {
+            eprintln!("FRESH_WRITER_GROWTHS route={route} count={}", allocations.growth_requests());
+        }
+    }
     pub fn adopt(&self, store: &ProductStore, change: &VerifiedChange) -> Result<ProjectSnapshot> {
         if let ChangeAuthority::OwnedTransition(transition) = &change.authority {
-            return self.adopt_owned_transition(store,change,transition,
-                &mut crate::product_alloc::AllocationContext::new(), #[cfg(test)]None);
+            let mut writer_allocations = crate::product_alloc::AllocationContext::new();
+            let result = self.adopt_owned_transition(store,change,transition,
+                &mut writer_allocations, #[cfg(test)]None);
+            #[cfg(test)]
+            self.report_fresh_writer_growths_for_test("transition", &writer_allocations, &result);
+            return result;
         }
         if let ChangeAuthority::Owned(owned) = &change.authority {
-            return self.adopt_owned(
+            let mut writer_allocations = crate::product_alloc::AllocationContext::new();
+            let result = self.adopt_owned(
                 store,
                 change,
                 owned,
-                &mut crate::product_alloc::AllocationContext::new(),
+                &mut writer_allocations,
                 #[cfg(test)]
                 None,
             );
+            #[cfg(test)]
+            self.report_fresh_writer_growths_for_test(
+                if matches!(&owned.mode, OwnedChoiceMode::Activate) { "activate" } else { "record" },
+                &writer_allocations, &result);
+            return result;
         }
         let scoped = match &change.authority {
             ChangeAuthority::ScalarActivation(p) => Some(p.clone()),

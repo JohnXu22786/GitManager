@@ -942,15 +942,20 @@ fn distinct_historical_intentions_and_pending_terminal_history_survive_real_comm
 }
 #[test]
 fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
-    two_prospectives_fixture(false);
+    two_prospectives_fixture(writer_allocations::WriterControls::None);
 }
 
 #[test]
 fn owned_writer_allocations_real_choice_routes() {
-    two_prospectives_fixture(true);
+    two_prospectives_fixture(writer_allocations::WriterControls::Legacy);
 }
 
-fn two_prospectives_fixture(writer_controls: bool) {
+#[test]
+fn owned_writer_adoption_allocations_real_choice_route() {
+    two_prospectives_fixture(writer_allocations::WriterControls::Structural);
+}
+
+fn two_prospectives_fixture(writer_controls: writer_allocations::WriterControls) {
     let (_dir, store, a, b) = setup_operable();
     let scalar = store.load().unwrap();
     IntentArchive::new(ProductStore::open(_dir.path().join("store")).unwrap())
@@ -963,7 +968,7 @@ fn two_prospectives_fixture(writer_controls: bool) {
         "record-one",
         DecisionOutcome::Deferred,
     );
-    let once = if writer_controls {
+    let once = if writer_controls == writer_allocations::WriterControls::Legacy {
         writer_allocations::adopt_with_writer_allocation_controls(
             &engine(&store), &store, &first, &_dir.path().join("store"), 1, "choice_record")
     } else {
@@ -1030,11 +1035,14 @@ fn two_prospectives_fixture(writer_controls: bool) {
             "fresh-adopt",
         )
         .unwrap();
-    let after = if writer_controls {
-        writer_allocations::adopt_with_writer_allocation_controls(
-            &e, &store, &change, &_dir.path().join("store"), 2, "choice_activate")
-    } else {
-        e.adopt(&store, &change).unwrap()
+    let after = match writer_controls {
+        writer_allocations::WriterControls::Legacy =>
+            writer_allocations::adopt_with_writer_allocation_controls(
+                &e, &store, &change, &_dir.path().join("store"), 2, "choice_activate"),
+        writer_allocations::WriterControls::Structural =>
+            writer_allocations::adopt_with_writer_adoption_controls(
+                &e, &store, &change, &_dir.path().join("store"), "choice_activate"),
+        writer_allocations::WriterControls::None => e.adopt(&store, &change).unwrap(),
     };
     assert_eq!(
         after.owned_scope().unwrap().rehearsals,

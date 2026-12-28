@@ -299,7 +299,11 @@ impl ProjectSnapshot {
             adoptions: self.adoptions.clone(),
             operations: self.operations.clone(),
             artifacts: self.artifacts.clone(),
-            scope: self.scope.clone(),
+            scope: match &self.scope {
+                ScopeEnvelope::ScalarV1(state) => ScopeEnvelope::ScalarV1(state.clone()),
+                ScopeEnvelope::OwnedV2(state) =>
+                    ScopeEnvelope::OwnedV2(state.clone_for_owned_writer(writer_allocations)?),
+            },
         })
     }
 }
@@ -338,8 +342,10 @@ impl WriterFinalOwnerTest {
         if !matches!(thread.name(), Some(
             "two_prospectives_survive_later_work_and_exact_pending_resolution"
             | "owned_writer_allocations_real_choice_routes"
+            | "owned_writer_adoption_allocations_real_choice_route"
             | "combined_transition_reuse_genuine_route"
             | "owned_writer_allocations_real_transition_routes"
+            | "owned_writer_adoption_allocations_real_transition_routes"
             | "actual_locked_retained_boundaries_refuse_changed_fixture_and_retry"
         )) { return None; }
         Some(Self { route, candidate: WriterFinalFieldOwners::of(candidate),
@@ -390,8 +396,10 @@ impl ScopeCandidateOwnerMoveTest {
         if !matches!(thread.name(), Some(
             "two_prospectives_survive_later_work_and_exact_pending_resolution"
             | "owned_writer_allocations_real_choice_routes"
+            | "owned_writer_adoption_allocations_real_choice_route"
             | "combined_transition_reuse_genuine_route"
             | "owned_writer_allocations_real_transition_routes"
+            | "owned_writer_adoption_allocations_real_transition_routes"
             | "actual_locked_retained_boundaries_refuse_changed_fixture_and_retry"
         )) { return None; }
         let (scalar, layers, compositions, rehearsals) = match scope {

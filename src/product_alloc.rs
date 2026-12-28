@@ -49,6 +49,32 @@ pub struct AllocationContext {
     requests: usize,
     first_failure: Option<AllocationFailure>,
 }
+#[cfg(test)]
+thread_local! {
+    // Observe actual requests only for the nominated caller cursor; this never
+    // changes injection or allocation behavior and adds no context fields.
+    static WRITER_GROWTH_TRACE: std::cell::RefCell<Option<(*const AllocationContext, Vec<(AllocationSite, usize)>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn observe_writer_growths_for_test<T>(
+    cx: &mut AllocationContext, run: impl FnOnce(&mut AllocationContext) -> T,
+) -> (T, Vec<(AllocationSite, usize)>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) { WRITER_GROWTH_TRACE.with(|state| { state.borrow_mut().take(); }); }
+    }
+    WRITER_GROWTH_TRACE.with(|state| {
+        assert!(state.borrow().is_none(), "nested writer growth trace");
+        *state.borrow_mut() = Some((cx as *const AllocationContext, Vec::new()));
+    });
+    let _reset = Reset;
+    let result = run(cx);
+    let (_, trace) = WRITER_GROWTH_TRACE.with(|state| state.borrow_mut().take().unwrap());
+    (result, trace)
+}
+
 impl AllocationContext {
     pub const fn new() -> Self {
         Self { until_failure: None, sticky: false, requests: 0, first_failure: None }
@@ -67,6 +93,12 @@ impl AllocationContext {
     }
     fn growth(&mut self, site: AllocationSite, bytes: usize) -> Result<(), AllocationFailure> {
         self.requests = self.requests.saturating_add(1);
+        #[cfg(test)]
+        WRITER_GROWTH_TRACE.with(|state| {
+            if let Some((owner, trace)) = state.borrow_mut().as_mut() {
+                if std::ptr::eq(*owner, self) { trace.push((site, bytes)); }
+            }
+        });
         let inject = self.until_failure.map(|n| n.get() == 1).unwrap_or(false);
         if let Some(n) = self.until_failure {
             self.until_failure = NonZeroUsize::new(n.get() - 1);

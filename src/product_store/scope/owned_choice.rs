@@ -42,6 +42,10 @@ impl PreparedOwnedScopedChangeV2 {
     pub fn target(&self) -> &CapturedProgram {
         &self.execution.target
     }
+    #[cfg(test)]
+    pub(crate) fn writer_compatibility_for_test(&self) -> &CompatibilityReport {
+        &self.compatibility
+    }
     pub fn initialized(&self) -> &DataSnapshot {
         &self.execution.initialized
     }
@@ -414,23 +418,28 @@ impl ProductStore {
                     .compositions
                     .insert(fresh.manifest.identity()?, fresh.manifest.clone());
                 state.initializations.push(fresh.initialization.clone());
-                state.adoptions.push(OwnedAdoptionV2 {
+                let mut accepted = Vec::new();
+                for decision in decisions.decisions.iter().filter(|d| {
+                    d.status == DecisionStatus::Active
+                        && !current.decisions.decisions.iter().any(|old| old.id == d.id)
+                }) {
+                    let id = crate::product_alloc::try_copy_str(&decision.id, writer_allocations,
+                        crate::product_alloc::AllocationSite::String)?;
+                    crate::product_alloc::try_push(&mut accepted, id, writer_allocations,
+                        crate::product_alloc::AllocationSite::Vector)?;
+                }
+                let receipt = OwnedAdoptionV2 {
                     version: OWNED_SCOPE_VERSION,
-                    decisions: decisions
-                        .decisions
-                        .iter()
-                        .filter(|d| {
-                            d.status == DecisionStatus::Active
-                                && !current.decisions.decisions.iter().any(|old| old.id == d.id)
-                        })
-                        .map(|d| d.id.clone())
-                        .collect(),
+                    decisions: accepted,
                     plan: adoption.plan.identity()?,
                     composition: fresh.manifest.identity()?,
                     initialization: Some(fresh.initialization.identity()?),
-                    initialized_compatibility: fresh.compatibility.clone(),
+                    initialized_compatibility: owned_wire::clone_compatibility_for_owned_writer(
+                        &fresh.compatibility, writer_allocations)?,
                     revision: next.revision,
-                });
+                };
+                crate::product_alloc::try_push(&mut state.adoptions, receipt, writer_allocations,
+                    crate::product_alloc::AllocationSite::Vector)?;
             }
             OwnedChoiceMode::Record(ids) => {
                 let rehearsal = fresh.rehearsal(decisions, ids, &adoption.plan)?;

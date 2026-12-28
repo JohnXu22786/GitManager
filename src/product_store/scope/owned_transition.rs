@@ -486,6 +486,10 @@ impl PreparedOwnedTransitionV2 {
     pub fn target(&self) -> &CapturedProgram {
         &self.execution.target
     }
+    #[cfg(test)]
+    pub(crate) fn writer_compatibility_for_test(&self) -> &CompatibilityReport {
+        &self.compatibility
+    }
     pub fn seed(&self) -> &DataSnapshot {
         self.execution.seed()
     }
@@ -834,15 +838,18 @@ impl ProductStore {
             fresh.execution.manifest.identity()?,
             fresh.execution.manifest.clone(),
         );
-        state.adoptions.push(OwnedAdoptionV2 {
+        let receipt = OwnedAdoptionV2 {
             version: OWNED_SCOPE_VERSION,
             decisions: vec![],
             plan: adoption.plan.identity()?,
             composition: fresh.execution.manifest.identity()?,
             initialization: None,
-            initialized_compatibility: fresh.compatibility.clone(),
+            initialized_compatibility: owned_wire::clone_compatibility_for_owned_writer(
+                &fresh.compatibility, writer_allocations)?,
             revision,
-        });
+        };
+        crate::product_alloc::try_push(&mut state.adoptions, receipt, writer_allocations,
+            crate::product_alloc::AllocationSite::Vector)?;
         #[cfg(test)]
         super::ScopeCandidateOwnerMoveTest::verify(owner_move, &next.scope);
         #[cfg(test)]

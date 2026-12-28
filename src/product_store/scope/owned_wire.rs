@@ -157,6 +157,61 @@ pub struct OwnedAdoptionV2 {
     pub initialized_compatibility: CompatibilityReport,
     pub revision: u64,
 }
+// Closed writer-only copies. The vector backing and every copied variable
+// string below belong to the actual returned persisted receipt, not scratch.
+fn writer_copy_string(value: &str, cx: &mut crate::product_alloc::AllocationContext) -> Result<String> {
+    Ok(crate::product_alloc::try_copy_str(value, cx, crate::product_alloc::AllocationSite::String)?)
+}
+
+fn writer_copy_vec<T, U>(
+    values: &[T], cx: &mut crate::product_alloc::AllocationContext,
+    mut copy: impl FnMut(&T, &mut crate::product_alloc::AllocationContext) -> Result<U>,
+) -> Result<Vec<U>> {
+    let mut result = Vec::new();
+    crate::product_alloc::try_reserve(&mut result, values.len(), cx, crate::product_alloc::AllocationSite::Vector)?;
+    for value in values { result.push(copy(value, cx)?); }
+    Ok(result)
+}
+
+pub(super) fn clone_compatibility_for_owned_writer(
+    report: &CompatibilityReport, cx: &mut crate::product_alloc::AllocationContext,
+) -> Result<CompatibilityReport> {
+    Ok(CompatibilityReport {
+        state: report.state,
+        current_data: report.current_data.try_copy_with(cx)?,
+        target_program: report.target_program.try_copy_with(cx)?,
+        retained_records: writer_copy_vec(&report.retained_records, cx, |record, cx| {
+            Ok(RecordRef {
+                entity: writer_copy_string(&record.entity, cx)?,
+                record: writer_copy_string(&record.record, cx)?,
+            })
+        })?,
+        retained_events: writer_copy_vec(&report.retained_events, cx, |id, cx| writer_copy_string(id, cx))?,
+        retained_fields: writer_copy_vec(&report.retained_fields, cx, |field, cx| {
+            Ok(SemanticKey {
+                kind: field.kind,
+                entity: field.entity.as_ref().map(|id| writer_copy_string(id, cx)).transpose()?,
+                id: writer_copy_string(&field.id, cx)?,
+            })
+        })?,
+        issues: writer_copy_vec(&report.issues, cx, |issue, cx| writer_copy_string(issue, cx))?,
+    })
+}
+
+impl OwnedAdoptionV2 {
+    fn clone_for_owned_writer(&self, cx: &mut crate::product_alloc::AllocationContext) -> Result<Self> {
+        Ok(Self {
+            version: self.version,
+            decisions: writer_copy_vec(&self.decisions, cx, |id, cx| writer_copy_string(id, cx))?,
+            plan: self.plan.try_copy_with(cx)?,
+            composition: self.composition.try_copy_with(cx)?,
+            initialization: self.initialization.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
+            initialized_compatibility: clone_compatibility_for_owned_writer(&self.initialized_compatibility, cx)?,
+            revision: self.revision,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnedRehearsalV2 {
@@ -221,6 +276,19 @@ pub struct OwnedScopeStateV2 {
     pub adoptions: Vec<OwnedAdoptionV2>,
     pub rehearsals: BTreeMap<Digest, OwnedRehearsalV2>,
     pub correspondences: BTreeMap<Digest, OwnedCorrespondenceReceiptV2>,
+}
+impl OwnedScopeStateV2 {
+    pub(super) fn clone_for_owned_writer(&self, cx: &mut crate::product_alloc::AllocationContext) -> Result<Self> {
+        Ok(Self {
+            version: self.version,
+            layers: self.layers.clone(),
+            compositions: self.compositions.clone(),
+            initializations: self.initializations.clone(),
+            adoptions: writer_copy_vec(&self.adoptions, cx, OwnedAdoptionV2::clone_for_owned_writer)?,
+            rehearsals: self.rehearsals.clone(),
+            correspondences: self.correspondences.clone(),
+        })
+    }
 }
 impl Default for OwnedScopeStateV2 {
     fn default() -> Self {

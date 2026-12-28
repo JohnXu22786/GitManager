@@ -433,11 +433,11 @@ struct OrdinaryPrefixFixture {
     pointer: Vec<u8>,
 }
 fn ordinary_prefix_history_fixture(mode: OrdinaryPrefixHistory) -> OrdinaryPrefixFixture {
-    ordinary_prefix_history_fixture_with_writer_controls(mode, false)
+    ordinary_prefix_history_fixture_with_writer_controls(mode, writer_allocations::WriterControls::None)
 }
 
 fn ordinary_prefix_history_fixture_with_writer_controls(
-    mode: OrdinaryPrefixHistory, writer_controls: bool,
+    mode: OrdinaryPrefixHistory, writer_controls: writer_allocations::WriterControls,
 ) -> OrdinaryPrefixFixture {
     let (dir, store, a, b) = archive_policy_small_basis();
     let initial = archive_policy_adopt_small(&store, &a, &b, false);
@@ -458,11 +458,14 @@ fn ordinary_prefix_history_fixture_with_writer_controls(
         assert_eq!(report.disposition, CheckDisposition::Ready);
         let change = engine(&store).prepare_owned_implementation_evolution(&store, prepared,
             "prefix-evolution").unwrap();
-        let evolved = if writer_controls {
-            writer_allocations::adopt_with_writer_allocation_controls(
-                &engine(&store), &store, &change, &dir.path().join("store"), 1, "evolution")
-        } else {
-            engine(&store).adopt(&store, &change).unwrap()
+        let evolved = match writer_controls {
+            writer_allocations::WriterControls::Legacy =>
+                writer_allocations::adopt_with_writer_allocation_controls(
+                    &engine(&store), &store, &change, &dir.path().join("store"), 1, "evolution"),
+            writer_allocations::WriterControls::Structural =>
+                writer_allocations::adopt_with_writer_adoption_controls(
+                    &engine(&store), &store, &change, &dir.path().join("store"), "evolution"),
+            writer_allocations::WriterControls::None => engine(&store).adopt(&store, &change).unwrap(),
         };
         assert_eq!(evolved.data, before_evolution.data);
         assert_eq!(evolved.decisions, initial.decisions);
@@ -485,11 +488,14 @@ fn ordinary_prefix_history_fixture_with_writer_controls(
         let change = engine(&store).prepare_owned_withdrawal(&store, prepared,
             &["owned-policy".into()], "prefix-withdrawal").unwrap();
         assert_eq!(store.load().unwrap(), before_withdrawal);
-        let withdrawn = if writer_controls {
-            writer_allocations::adopt_with_writer_allocation_controls(
-                &engine(&store), &store, &change, &dir.path().join("store"), 2, "withdrawal")
-        } else {
-            engine(&store).adopt(&store, &change).unwrap()
+        let withdrawn = match writer_controls {
+            writer_allocations::WriterControls::Legacy =>
+                writer_allocations::adopt_with_writer_allocation_controls(
+                    &engine(&store), &store, &change, &dir.path().join("store"), 2, "withdrawal"),
+            writer_allocations::WriterControls::Structural =>
+                writer_allocations::adopt_with_writer_adoption_controls(
+                    &engine(&store), &store, &change, &dir.path().join("store"), "withdrawal"),
+            writer_allocations::WriterControls::None => engine(&store).adopt(&store, &change).unwrap(),
         };
         assert_eq!(withdrawn.data, before_withdrawal.data);
     }
@@ -589,7 +595,17 @@ fn combined_transition_reuse_genuine_route() {
 
 #[test]
 fn owned_writer_allocations_real_transition_routes() {
-    let fixture = ordinary_prefix_history_fixture_with_writer_controls(OrdinaryPrefixHistory::ThreeZero, true);
+    let fixture = ordinary_prefix_history_fixture_with_writer_controls(
+        OrdinaryPrefixHistory::ThreeZero, writer_allocations::WriterControls::Legacy);
+    fixture.current.assert_combined_transition_reuse_for_test(false);
+    assert_eq!(fixture.store.load().unwrap(), fixture.current);
+    assert_eq!(std::fs::read(fixture.dir.path().join("store/CURRENT")).unwrap(), fixture.pointer);
+}
+
+#[test]
+fn owned_writer_adoption_allocations_real_transition_routes() {
+    let fixture = ordinary_prefix_history_fixture_with_writer_controls(
+        OrdinaryPrefixHistory::ThreeZero, writer_allocations::WriterControls::Structural);
     fixture.current.assert_combined_transition_reuse_for_test(false);
     assert_eq!(fixture.store.load().unwrap(), fixture.current);
     assert_eq!(std::fs::read(fixture.dir.path().join("store/CURRENT")).unwrap(), fixture.pointer);
