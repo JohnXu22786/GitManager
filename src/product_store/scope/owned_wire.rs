@@ -119,6 +119,34 @@ impl OwnedCompositionV2 {
     pub fn identity(&self) -> Result<Digest> {
         identity("owned-scope-composition/2", self)
     }
+
+    // New persisted writer manifests use the caller's existing allocation
+    // domain for these closed owners. The basis and active BTreeSet remain
+    // legacy copies; this is not a claim of whole-manifest fallibility.
+    pub(super) fn clone_for_owned_writer(&self, cx: &mut crate::product_alloc::AllocationContext) -> Result<Self> {
+        Ok(Self {
+            version: self.version,
+            lowering: self.lowering,
+            basis: self.basis.clone(),
+            transition: self.transition,
+            business: self.business.try_copy_with(cx)?,
+            layers: writer_copy_vec(&self.layers, cx, |id, cx| Ok(id.try_copy_with(cx)?))?,
+            active: self.active.clone(),
+            previous: self.previous.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
+            operation: writer_copy_string(&self.operation, cx)?,
+            runtime: writer_copy_string(&self.runtime, cx)?,
+            driver: writer_copy_string(&self.driver, cx)?,
+            output: self.output.try_copy_with(cx)?,
+            correspondences: writer_copy_vec(&self.correspondences, cx, |correspondence, cx| {
+                Ok(OwnedImplementationCorrespondenceV2 {
+                    version: correspondence.version,
+                    source: correspondence.source.try_copy_with(cx)?,
+                    target: correspondence.target.try_copy_with(cx)?,
+                    sources: writer_copy_source_request(&correspondence.sources, cx)?,
+                })
+            })?,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -171,6 +199,45 @@ fn writer_copy_vec<T, U>(
     crate::product_alloc::try_reserve(&mut result, values.len(), cx, crate::product_alloc::AllocationSite::Vector)?;
     for value in values { result.push(copy(value, cx)?); }
     Ok(result)
+}
+
+fn writer_copy_source_request(
+    request: &OwnedSourceRequest, cx: &mut crate::product_alloc::AllocationContext,
+) -> Result<OwnedSourceRequest> {
+    Ok(OwnedSourceRequest {
+        before: request.before.try_copy_with(cx)?,
+        after: request.after.try_copy_with(cx)?,
+        root_entity: writer_copy_string(&request.root_entity, cx)?,
+        edits: writer_copy_vec(&request.edits, cx, |edit, cx| {
+            Ok(OwnedSpanEdit {
+                id: writer_copy_string(&edit.id, cx)?,
+                before: writer_copy_endpoint(&edit.before, cx)?,
+                after: writer_copy_endpoint(&edit.after, cx)?,
+            })
+        })?,
+    })
+}
+
+fn writer_copy_endpoint(
+    endpoint: &OwnedSpanEndpoint, cx: &mut crate::product_alloc::AllocationContext,
+) -> Result<OwnedSpanEndpoint> {
+    Ok(OwnedSpanEndpoint {
+        source: endpoint.source.try_copy_with(cx)?,
+        action: writer_copy_string(&endpoint.action, cx)?,
+        list_path: writer_copy_vec(&endpoint.list_path, cx, |index, _| Ok(*index))?,
+        start: endpoint.start,
+        len: endpoint.len,
+        kinds: writer_copy_vec(&endpoint.kinds, cx, |kind, _| Ok(*kind))?,
+        digest: endpoint.digest.try_copy_with(cx)?,
+        previous: endpoint.previous.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
+        next: endpoint.next.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
+        root: endpoint.root.as_ref().map(|root| -> Result<OwnedRootBinding> {
+            Ok(OwnedRootBinding {
+                name: writer_copy_string(&root.name, cx)?,
+                value_type: crate::product_contract::try_clone_type_with(&root.value_type, cx)?,
+            })
+        }).transpose()?,
+    })
 }
 
 pub(super) fn clone_compatibility_for_owned_writer(

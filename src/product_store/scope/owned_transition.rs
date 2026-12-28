@@ -490,6 +490,10 @@ impl PreparedOwnedTransitionV2 {
     pub(crate) fn writer_compatibility_for_test(&self) -> &CompatibilityReport {
         &self.compatibility
     }
+    #[cfg(test)]
+    pub(crate) fn writer_manifest_for_test(&self) -> &OwnedCompositionV2 {
+        &self.execution.manifest
+    }
     pub fn seed(&self) -> &DataSnapshot {
         self.execution.seed()
     }
@@ -836,7 +840,7 @@ impl ProductStore {
         let state = next.owned_scope_mut()?;
         state.compositions.insert(
             fresh.execution.manifest.identity()?,
-            fresh.execution.manifest.clone(),
+            fresh.execution.manifest.clone_for_owned_writer(writer_allocations)?,
         );
         let receipt = OwnedAdoptionV2 {
             version: OWNED_SCOPE_VERSION,

@@ -968,11 +968,12 @@ fn two_prospectives_fixture(writer_controls: writer_allocations::WriterControls)
         "record-one",
         DecisionOutcome::Deferred,
     );
-    let once = if writer_controls == writer_allocations::WriterControls::Legacy {
-        writer_allocations::adopt_with_writer_allocation_controls(
-            &engine(&store), &store, &first, &_dir.path().join("store"), 1, "choice_record")
-    } else {
-        engine(&store).adopt(&store, &first).unwrap()
+    let once = match writer_controls {
+        writer_allocations::WriterControls::Legacy => writer_allocations::adopt_with_writer_allocation_controls(
+            &engine(&store), &store, &first, &_dir.path().join("store"), 1, "choice_record"),
+        writer_allocations::WriterControls::Structural => writer_allocations::adopt_with_writer_adoption_controls(
+            &engine(&store), &store, &first, &_dir.path().join("store"), "choice_record"),
+        writer_allocations::WriterControls::None => engine(&store).adopt(&store, &first).unwrap(),
     };
     let p2 = prepared(&store, &a, &b, "recipe-two");
     assert_ne!(p.target(), p2.target());

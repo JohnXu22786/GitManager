@@ -46,6 +46,10 @@ impl PreparedOwnedScopedChangeV2 {
     pub(crate) fn writer_compatibility_for_test(&self) -> &CompatibilityReport {
         &self.compatibility
     }
+    #[cfg(test)]
+    pub(crate) fn writer_manifest_for_test(&self) -> &OwnedCompositionV2 {
+        &self.manifest
+    }
     pub fn initialized(&self) -> &DataSnapshot {
         &self.execution.initialized
     }
@@ -115,6 +119,7 @@ impl PreparedOwnedScopedChangeV2 {
         graph: &DecisionGraph,
         ids: &[Id],
         plan: &AdoptionPlan,
+        writer_allocations: Option<&mut crate::product_alloc::AllocationContext>,
     ) -> Result<OwnedRehearsalV2> {
         let mut witnesses = BTreeMap::new();
         for id in ids {
@@ -151,7 +156,10 @@ impl PreparedOwnedScopedChangeV2 {
         }
         Ok(OwnedRehearsalV2 {
             version: OWNED_SCOPE_VERSION,
-            manifest: self.manifest.clone(),
+            manifest: match writer_allocations {
+                Some(cx) => self.manifest.clone_for_owned_writer(cx)?,
+                None => self.manifest.clone(),
+            },
             seed: self.initialized().identity()?,
             layer: Some(self.layer.clone()),
             initialization: Some(self.initialization.clone()),
@@ -176,7 +184,7 @@ impl PreparedOwnedScopedChangeV2 {
                 &(
                     plan,
                     graph,
-                    owned_wire::recording_request(&self.rehearsal(graph, ids, plan)?, &[])?,
+                    owned_wire::recording_request(&self.rehearsal(graph, ids, plan, None)?, &[])?,
                 ),
             ),
         }
@@ -416,7 +424,7 @@ impl ProductStore {
                     .insert(fresh.layer.identity()?, fresh.layer.clone());
                 state
                     .compositions
-                    .insert(fresh.manifest.identity()?, fresh.manifest.clone());
+                    .insert(fresh.manifest.identity()?, fresh.manifest.clone_for_owned_writer(writer_allocations)?);
                 state.initializations.push(fresh.initialization.clone());
                 let mut accepted = Vec::new();
                 for decision in decisions.decisions.iter().filter(|d| {
@@ -442,7 +450,7 @@ impl ProductStore {
                     crate::product_alloc::AllocationSite::Vector)?;
             }
             OwnedChoiceMode::Record(ids) => {
-                let rehearsal = fresh.rehearsal(decisions, ids, &adoption.plan)?;
+                let rehearsal = fresh.rehearsal(decisions, ids, &adoption.plan, Some(writer_allocations))?;
                 state.rehearsals.insert(rehearsal.identity()?, rehearsal);
             }
         }

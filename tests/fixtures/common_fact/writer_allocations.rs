@@ -1,9 +1,11 @@
 //! Actual durable writer allocation refusals on the original verified change.
 use crate::product_alloc::{observe_writer_growths_for_test, AllocationContext, AllocationFailure, AllocationFailureKind, AllocationSite};
 use crate::product_decisions::{DecisionEngine, DecisionError, VerifiedChange};
-use crate::product_contract::{CompatibilityReport, DecisionStatus, Id, RecordRef, SemanticKey};
+use crate::product_contract::{CompatibilityReport, DecisionStatus, Digest, Id, RecordRef, SemanticKey, Type};
 use crate::product_runtime::LocalRuntime;
-use crate::product_store::{scope::OwnedAdoptionV2, PointerCodecFailure, ProductStore, ProjectSnapshot, StoreError};
+use crate::product_store::{scope::{OwnedAdoptionV2, OwnedCompositionV2,
+    OwnedImplementationCorrespondenceV2, OwnedSpanEdit, OwnedSpanEndpoint, OwnedStatementKind},
+    PointerCodecFailure, ProductStore, ProjectSnapshot, StoreError};
 use std::{ffi::OsString, mem::size_of, num::NonZeroUsize, path::Path};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,54 @@ fn compatibility_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, report: &C
     vector::<String>(shape, format!("{prefix}.issues.vector"), report.issues.len());
     for issue in &report.issues { string(shape, format!("{prefix}.issues.string"), issue.len()); }
 }
+fn type_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, value: &Type) {
+    match value {
+        Type::Reference { entity } => string(shape, format!("{prefix}.entity"), entity.len()),
+        Type::List { item } | Type::Optional { item } => {
+            type_shape(shape, &format!("{prefix}.item"), item);
+            shape.push(ExpectedGrowth { label: format!("{prefix}.box"), site: AllocationSite::Box,
+                bytes: size_of::<Type>() });
+        }
+        Type::Boolean | Type::Integer | Type::Text | Type::Date => {}
+    }
+}
+fn endpoint_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, endpoint: &OwnedSpanEndpoint) {
+    string(shape, format!("{prefix}.source"), endpoint.source.as_str().len());
+    string(shape, format!("{prefix}.action"), endpoint.action.len());
+    vector::<usize>(shape, format!("{prefix}.list_path"), endpoint.list_path.len());
+    vector::<OwnedStatementKind>(shape, format!("{prefix}.kinds"), endpoint.kinds.len());
+    string(shape, format!("{prefix}.digest"), endpoint.digest.as_str().len());
+    if let Some(id) = &endpoint.previous { string(shape, format!("{prefix}.previous"), id.as_str().len()); }
+    if let Some(id) = &endpoint.next { string(shape, format!("{prefix}.next"), id.as_str().len()); }
+    if let Some(root) = &endpoint.root {
+        string(shape, format!("{prefix}.root.name"), root.name.len());
+        type_shape(shape, &format!("{prefix}.root.type"), &root.value_type);
+    }
+}
+fn manifest_shape(shape: &mut Vec<ExpectedGrowth>, manifest: &OwnedCompositionV2) {
+    string(shape, "manifest.business".into(), manifest.business.as_str().len());
+    vector::<Digest>(shape, "manifest.layers.vector".into(), manifest.layers.len());
+    for id in &manifest.layers { string(shape, "manifest.layers.id".into(), id.as_str().len()); }
+    if let Some(id) = &manifest.previous { string(shape, "manifest.previous".into(), id.as_str().len()); }
+    string(shape, "manifest.operation".into(), manifest.operation.len());
+    string(shape, "manifest.runtime".into(), manifest.runtime.len());
+    string(shape, "manifest.driver".into(), manifest.driver.len());
+    string(shape, "manifest.output".into(), manifest.output.as_str().len());
+    vector::<OwnedImplementationCorrespondenceV2>(shape, "manifest.correspondences.vector".into(), manifest.correspondences.len());
+    for c in &manifest.correspondences {
+        string(shape, "manifest.correspondence.source".into(), c.source.as_str().len());
+        string(shape, "manifest.correspondence.target".into(), c.target.as_str().len());
+        string(shape, "manifest.request.before".into(), c.sources.before.as_str().len());
+        string(shape, "manifest.request.after".into(), c.sources.after.as_str().len());
+        string(shape, "manifest.request.root_entity".into(), c.sources.root_entity.len());
+        vector::<OwnedSpanEdit>(shape, "manifest.request.edits.vector".into(), c.sources.edits.len());
+        for edit in &c.sources.edits {
+            string(shape, "manifest.edit.id".into(), edit.id.len());
+            endpoint_shape(shape, "manifest.edit.before", &edit.before);
+            endpoint_shape(shape, "manifest.edit.after", &edit.after);
+        }
+    }
+}
 fn original_adoptions(snapshot: &ProjectSnapshot) -> &[OwnedAdoptionV2] {
     snapshot.owned_scope().map(|s| s.adoptions.as_slice()).unwrap_or(&[])
 }
@@ -86,6 +136,8 @@ fn expected_writer_shape(original: &ProjectSnapshot, change: &VerifiedChange) ->
         }
         compatibility_shape(&mut fixed, &format!("{prefix}.compat"), &receipt.initialized_compatibility);
     }
+    let manifest = change.writer_manifest_for_test().expect("actual owned writer manifest");
+    manifest_shape(&mut fixed, manifest);
     let append = change.writer_adoption_inputs_for_test().map(|(report, graph, initial)| {
         if initial {
             let ids: Vec<_> = graph.decisions.iter().filter(|d| d.status == DecisionStatus::Active
@@ -160,6 +212,27 @@ fn assert_receipts(original: &ProjectSnapshot, committed: &ProjectSnapshot, chan
     } else {
         assert_eq!(actual.len(), retained.len());
     }
+    let manifest = change.writer_manifest_for_test().unwrap();
+    let state = committed.owned_scope().unwrap();
+    let stored = if change.writer_adoption_inputs_for_test().is_some() {
+        let receipt = actual.last().unwrap();
+        state.compositions.get(&receipt.composition).unwrap()
+    } else {
+        let rehearsal = state.rehearsals.values().find(|r| r.recorded_by == change.plan().id).unwrap();
+        &rehearsal.manifest
+    };
+    assert_eq!(stored, manifest);
+    assert_eq!(stored.identity().unwrap(), manifest.identity().unwrap());
+    let edits: Vec<_> = stored.correspondences.iter().flat_map(|c| c.sources.edits.iter()).collect();
+    let endpoints: Vec<_> = edits.iter().flat_map(|edit| [&edit.before, &edit.after]).collect();
+    eprintln!("WRITER_MANIFEST layers={} previous={} correspondences={} edits={} endpoints={} paths={} kinds={} previous_endpoints={} next_endpoints={} roots={} reference_roots={}",
+        stored.layers.len(), stored.previous.is_some(), stored.correspondences.len(), edits.len(),
+        endpoints.len(), endpoints.iter().filter(|e| !e.list_path.is_empty()).count(),
+        endpoints.iter().filter(|e| !e.kinds.is_empty()).count(),
+        endpoints.iter().filter(|e| e.previous.is_some()).count(),
+        endpoints.iter().filter(|e| e.next.is_some()).count(),
+        endpoints.iter().filter(|e| e.root.is_some()).count(),
+        endpoints.iter().filter(|e| e.root.as_ref().is_some_and(|r| matches!(&r.value_type, Type::Reference { .. }))).count());
 }
 
 fn require_refusal(
@@ -211,17 +284,31 @@ fn run_writer_allocation_controls(
         });
         vec![ordinal]
     } else {
+        let manifest = change.writer_manifest_for_test().unwrap();
+        assert!(!manifest.layers.is_empty());
+        if matches!(route, "evolution" | "withdrawal") {
+            assert!(!manifest.correspondences.is_empty());
+            assert!(manifest.correspondences.iter().all(|c| !c.sources.edits.is_empty()));
+            assert!(manifest.previous.is_some());
+        } else {
+            assert!(manifest.correspondences.is_empty());
+        }
         let labels: &[&str] = match route {
+            "choice_record" => &["manifest.layers.vector", "manifest.operation"],
             "choice_activate" => &["new.decisions.vector", "new.compat.records.vector",
                 "new.compat.records.id", "new.compat.fields.vector", "new.compat.fields.entity",
                 "new.adoptions.append"],
             "evolution" => &["retained.adoptions.vector", "retained.0.decisions.vector",
-                "retained.0.decisions.id", "retained.0.initialization", "retained.0.compat.records.vector"],
+                "retained.0.decisions.id", "retained.0.initialization", "retained.0.compat.records.vector",
+                "manifest.correspondences.vector", "manifest.request.edits.vector",
+                "manifest.edit.before.list_path", "manifest.edit.before.root.type.entity"],
             "withdrawal" => {
                 let retained = original_adoptions(&original);
                 assert_eq!(retained.len(), 2);
                 assert!(retained[1].initialization.is_none() && retained[1].decisions.is_empty());
-                &["retained.1.compat.fields.id", "new.compat.events.vector", "new.compat.events.id"]
+                &["retained.1.compat.fields.id", "manifest.request.before",
+                    "manifest.edit.after.kinds", "manifest.edit.after.root.name",
+                    "new.compat.events.vector", "new.compat.events.id"]
             }
             _ => panic!("unrecognized structural writer route"),
         };
