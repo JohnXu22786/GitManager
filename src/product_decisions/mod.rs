@@ -208,6 +208,13 @@ impl VerifiedChange {
             _ => None,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn writer_layer_for_test(&self) -> Option<&crate::product_store::scope::OwnedLayerV2> {
+        match &self.authority {
+            ChangeAuthority::Owned(owned) => Some(owned.prepared.writer_layer_for_test()),
+            _ => None,
+        }
+    }
     pub fn report(&self) -> &CheckReport {
         &self.report
     }

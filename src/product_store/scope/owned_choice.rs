@@ -50,6 +50,10 @@ impl PreparedOwnedScopedChangeV2 {
     pub(crate) fn writer_manifest_for_test(&self) -> &OwnedCompositionV2 {
         &self.manifest
     }
+    #[cfg(test)]
+    pub(crate) fn writer_layer_for_test(&self) -> &OwnedLayerV2 {
+        &self.layer
+    }
     pub fn initialized(&self) -> &DataSnapshot {
         &self.execution.initialized
     }
@@ -119,7 +123,7 @@ impl PreparedOwnedScopedChangeV2 {
         graph: &DecisionGraph,
         ids: &[Id],
         plan: &AdoptionPlan,
-        writer_allocations: Option<&mut crate::product_alloc::AllocationContext>,
+        mut writer_allocations: Option<&mut crate::product_alloc::AllocationContext>,
     ) -> Result<OwnedRehearsalV2> {
         let mut witnesses = BTreeMap::new();
         for id in ids {
@@ -156,12 +160,15 @@ impl PreparedOwnedScopedChangeV2 {
         }
         Ok(OwnedRehearsalV2 {
             version: OWNED_SCOPE_VERSION,
-            manifest: match writer_allocations {
+            manifest: match writer_allocations.as_deref_mut() {
                 Some(cx) => self.manifest.clone_for_owned_writer(cx)?,
                 None => self.manifest.clone(),
             },
             seed: self.initialized().identity()?,
-            layer: Some(self.layer.clone()),
+            layer: Some(match writer_allocations {
+                Some(cx) => self.layer.clone_for_owned_writer(cx)?,
+                None => self.layer.clone(),
+            }),
             initialization: Some(self.initialization.clone()),
             compatibility: self.compatibility.clone(),
             recorded_by: plan.id.clone(),
@@ -421,7 +428,7 @@ impl ProductStore {
             OwnedChoiceMode::Activate => {
                 state
                     .layers
-                    .insert(fresh.layer.identity()?, fresh.layer.clone());
+                    .insert(fresh.layer.identity()?, fresh.layer.clone_for_owned_writer(writer_allocations)?);
                 state
                     .compositions
                     .insert(fresh.manifest.identity()?, fresh.manifest.clone_for_owned_writer(writer_allocations)?);

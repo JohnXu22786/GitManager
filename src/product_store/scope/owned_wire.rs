@@ -72,6 +72,36 @@ impl OwnedLayerV2 {
     pub fn identity(&self) -> Result<Digest> {
         identity("owned-scope-layer/2", self)
     }
+    // The actual new layer owner uses the existing writer domain for the
+    // closed fields. Basis, lifecycle proof and open projection/phase/value
+    // families deliberately retain their original ownership.
+    pub(super) fn clone_for_owned_writer(&self, cx: &mut crate::product_alloc::AllocationContext) -> Result<Self> {
+        Ok(Self {
+            version: self.version,
+            lowering: self.lowering,
+            operation: writer_copy_string(&self.operation, cx)?,
+            basis: self.basis.clone(),
+            candidate: self.candidate.try_copy_with(cx)?,
+            request: writer_copy_preview_request(&self.request, cx)?,
+            lifecycle: self.lifecycle.clone(),
+            inventory: OwnedInventoryV2 {
+                structure: writer_copy_structure(&self.inventory.structure, cx)?,
+                certificates: writer_copy_vec(&self.inventory.certificates, cx, |certificate, cx| {
+                    Ok(CommonFactCertificate {
+                        side: certificate.side,
+                        site: writer_copy_string(&certificate.site, cx)?,
+                        rule: writer_copy_string(&certificate.rule, cx)?,
+                        identity: certificate.identity.try_copy_with(cx)?,
+                    })
+                })?,
+                projections: self.inventory.projections.clone(),
+                phases: self.inventory.phases.clone(),
+                captured: self.inventory.captured.clone(),
+                outcome_comparison: writer_copy_vec(&self.inventory.outcome_comparison, cx,
+                    |outcome, cx| writer_copy_string(outcome, cx))?,
+            },
+        })
+    }
     pub fn scope(&self) -> DecisionScope {
         DecisionScope {
             operations: self.request.operations.clone(),
@@ -208,11 +238,88 @@ fn writer_copy_source_request(
         before: request.before.try_copy_with(cx)?,
         after: request.after.try_copy_with(cx)?,
         root_entity: writer_copy_string(&request.root_entity, cx)?,
-        edits: writer_copy_vec(&request.edits, cx, |edit, cx| {
-            Ok(OwnedSpanEdit {
-                id: writer_copy_string(&edit.id, cx)?,
-                before: writer_copy_endpoint(&edit.before, cx)?,
-                after: writer_copy_endpoint(&edit.after, cx)?,
+        edits: writer_copy_vec(&request.edits, cx, writer_copy_edit)?,
+    })
+}
+
+fn writer_copy_edit(edit: &OwnedSpanEdit, cx: &mut crate::product_alloc::AllocationContext) -> Result<OwnedSpanEdit> {
+    Ok(OwnedSpanEdit {
+        id: writer_copy_string(&edit.id, cx)?,
+        before: writer_copy_endpoint(&edit.before, cx)?,
+        after: writer_copy_endpoint(&edit.after, cx)?,
+    })
+}
+
+fn writer_copy_record_ref(record: &RecordRef, cx: &mut crate::product_alloc::AllocationContext) -> Result<RecordRef> {
+    Ok(RecordRef {
+        entity: writer_copy_string(&record.entity, cx)?,
+        record: writer_copy_string(&record.record, cx)?,
+    })
+}
+
+fn writer_copy_preview_request(request: &OwnedPreviewRequest, cx: &mut crate::product_alloc::AllocationContext) -> Result<OwnedPreviewRequest> {
+    Ok(OwnedPreviewRequest {
+        inventory: CommonFactInventoryRequest {
+            snapshot: request.inventory.snapshot.try_copy_with(cx)?,
+            sources: writer_copy_source_request(&request.inventory.sources, cx)?,
+            // Lifecycle suggestions still own arbitrary Expr trees.
+            lifecycle: request.inventory.lifecycle.clone(),
+        },
+        auxiliary: writer_copy_vec(&request.auxiliary, cx, |auxiliary, cx| {
+            Ok(OwnedAuxiliary {
+                entity: writer_copy_string(&auxiliary.entity, cx)?,
+                owner_field: writer_copy_string(&auxiliary.owner_field, cx)?,
+            })
+        })?,
+        population: match &request.population {
+            ScopePopulation::All => ScopePopulation::All,
+            ScopePopulation::FutureWork => ScopePopulation::FutureWork,
+            ScopePopulation::SelectedUnfinished { records } => ScopePopulation::SelectedUnfinished {
+                records: writer_copy_vec(records, cx, writer_copy_record_ref)?,
+            },
+        },
+        excluded_records: writer_copy_vec(&request.excluded_records, cx, writer_copy_record_ref)?,
+        operations: request.operations.clone(),
+        availability: request.availability.clone(),
+        purpose: writer_copy_string(&request.purpose, cx)?,
+    })
+}
+
+fn writer_copy_structure(structure: &OwnedStructuralReport, cx: &mut crate::product_alloc::AllocationContext) -> Result<OwnedStructuralReport> {
+    Ok(OwnedStructuralReport {
+        before: structure.before.try_copy_with(cx)?,
+        after: structure.after.try_copy_with(cx)?,
+        root_entity: writer_copy_string(&structure.root_entity, cx)?,
+        edits: writer_copy_vec(&structure.edits, cx, writer_copy_edit)?,
+        common_statements: writer_copy_vec(&structure.common_statements, cx, |statement, cx| {
+            Ok(OwnedCommonStatement {
+                action: writer_copy_string(&statement.action, cx)?,
+                before: writer_copy_vec(&statement.before, cx, |index, _| Ok(*index))?,
+                after: writer_copy_vec(&statement.after, cx, |index, _| Ok(*index))?,
+                kind: statement.kind,
+            })
+        })?,
+        writers: writer_copy_vec(&structure.writers, cx, |writer, cx| {
+            Ok(OwnedWriter {
+                side: writer.side,
+                source: writer.source.try_copy_with(cx)?,
+                action: writer_copy_string(&writer.action, cx)?,
+                path: writer_copy_vec(&writer.path, cx, |index, _| Ok(*index))?,
+                kind: writer.kind,
+                entity: writer_copy_string(&writer.entity, cx)?,
+                field: writer.field.as_ref().map(|id| writer_copy_string(id, cx)).transpose()?,
+                value_type: writer.value_type.as_ref().map(|typ| crate::product_contract::try_clone_type_with(typ, cx)).transpose()?,
+            })
+        })?,
+        changes: writer_copy_vec(&structure.changes, cx, |change, cx| {
+            Ok(OwnedStructuralChange {
+                kind: change.kind,
+                container: change.container.as_ref().map(|id| writer_copy_string(id, cx)).transpose()?,
+                id: writer_copy_string(&change.id, cx)?,
+                before: change.before.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
+                after: change.after.try_copy_with(cx)?,
+                before_type: change.before_type.as_ref().map(|typ| crate::product_contract::try_clone_type_with(typ, cx)).transpose()?,
+                after_type: change.after_type.as_ref().map(|typ| crate::product_contract::try_clone_type_with(typ, cx)).transpose()?,
             })
         })?,
     })

@@ -4,7 +4,9 @@ use crate::product_decisions::{DecisionEngine, DecisionError, VerifiedChange};
 use crate::product_contract::{CompatibilityReport, DecisionStatus, Digest, Id, RecordRef, SemanticKey, Type};
 use crate::product_runtime::LocalRuntime;
 use crate::product_store::{scope::{OwnedAdoptionV2, OwnedCompositionV2,
-    OwnedImplementationCorrespondenceV2, OwnedSpanEdit, OwnedSpanEndpoint, OwnedStatementKind},
+    CommonFactCertificate, OwnedAuxiliary, OwnedCommonStatement, OwnedImplementationCorrespondenceV2,
+    OwnedLayerV2, OwnedSpanEdit, OwnedSpanEndpoint, OwnedStatementKind, OwnedStructuralChange,
+    OwnedWriter, ScopePopulation},
     PointerCodecFailure, ProductStore, ProjectSnapshot, StoreError};
 use std::{ffi::OsString, mem::size_of, num::NonZeroUsize, path::Path};
 
@@ -92,6 +94,80 @@ fn endpoint_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, endpoint: &Owne
         type_shape(shape, &format!("{prefix}.root.type"), &root.value_type);
     }
 }
+fn edits_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, edits: &[OwnedSpanEdit]) {
+    vector::<OwnedSpanEdit>(shape, format!("{prefix}.vector"), edits.len());
+    for edit in edits {
+        string(shape, format!("{prefix}.id"), edit.id.len());
+        endpoint_shape(shape, &format!("{prefix}.before"), &edit.before);
+        endpoint_shape(shape, &format!("{prefix}.after"), &edit.after);
+    }
+}
+fn records_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, records: &[RecordRef]) {
+    vector::<RecordRef>(shape, format!("{prefix}.vector"), records.len());
+    for record in records {
+        string(shape, format!("{prefix}.entity"), record.entity.len());
+        string(shape, format!("{prefix}.record"), record.record.len());
+    }
+}
+fn layer_shape(shape: &mut Vec<ExpectedGrowth>, layer: &OwnedLayerV2) {
+    string(shape, "layer.operation".into(), layer.operation.len());
+    string(shape, "layer.candidate".into(), layer.candidate.as_str().len());
+    let request = &layer.request;
+    string(shape, "layer.request.snapshot".into(), request.inventory.snapshot.as_str().len());
+    let sources = &request.inventory.sources;
+    string(shape, "layer.request.sources.before".into(), sources.before.as_str().len());
+    string(shape, "layer.request.sources.after".into(), sources.after.as_str().len());
+    string(shape, "layer.request.sources.root_entity".into(), sources.root_entity.len());
+    edits_shape(shape, "layer.request.sources.edits", &sources.edits);
+    vector::<OwnedAuxiliary>(shape, "layer.request.auxiliary.vector".into(), request.auxiliary.len());
+    for aux in &request.auxiliary {
+        string(shape, "layer.request.auxiliary.entity".into(), aux.entity.len());
+        string(shape, "layer.request.auxiliary.owner_field".into(), aux.owner_field.len());
+    }
+    if let ScopePopulation::SelectedUnfinished { records } = &request.population {
+        records_shape(shape, "layer.request.population", records);
+    }
+    records_shape(shape, "layer.request.excluded", &request.excluded_records);
+    string(shape, "layer.request.purpose".into(), request.purpose.len());
+    let inventory = &layer.inventory;
+    let structure = &inventory.structure;
+    string(shape, "layer.structure.before".into(), structure.before.as_str().len());
+    string(shape, "layer.structure.after".into(), structure.after.as_str().len());
+    string(shape, "layer.structure.root_entity".into(), structure.root_entity.len());
+    edits_shape(shape, "layer.structure.edits", &structure.edits);
+    vector::<OwnedCommonStatement>(shape, "layer.structure.common.vector".into(), structure.common_statements.len());
+    for statement in &structure.common_statements {
+        string(shape, "layer.structure.common.action".into(), statement.action.len());
+        vector::<usize>(shape, "layer.structure.common.before".into(), statement.before.len());
+        vector::<usize>(shape, "layer.structure.common.after".into(), statement.after.len());
+    }
+    vector::<OwnedWriter>(shape, "layer.structure.writers.vector".into(), structure.writers.len());
+    for writer in &structure.writers {
+        string(shape, "layer.structure.writer.source".into(), writer.source.as_str().len());
+        string(shape, "layer.structure.writer.action".into(), writer.action.len());
+        vector::<usize>(shape, "layer.structure.writer.path".into(), writer.path.len());
+        string(shape, "layer.structure.writer.entity".into(), writer.entity.len());
+        if let Some(id) = &writer.field { string(shape, "layer.structure.writer.field".into(), id.len()); }
+        if let Some(typ) = &writer.value_type { type_shape(shape, "layer.structure.writer.type", typ); }
+    }
+    vector::<OwnedStructuralChange>(shape, "layer.structure.changes.vector".into(), structure.changes.len());
+    for change in &structure.changes {
+        if let Some(id) = &change.container { string(shape, "layer.structure.change.container".into(), id.len()); }
+        string(shape, "layer.structure.change.id".into(), change.id.len());
+        if let Some(id) = &change.before { string(shape, "layer.structure.change.before".into(), id.as_str().len()); }
+        string(shape, "layer.structure.change.after".into(), change.after.as_str().len());
+        if let Some(typ) = &change.before_type { type_shape(shape, "layer.structure.change.before_type", typ); }
+        if let Some(typ) = &change.after_type { type_shape(shape, "layer.structure.change.after_type", typ); }
+    }
+    vector::<CommonFactCertificate>(shape, "layer.certificates.vector".into(), inventory.certificates.len());
+    for cert in &inventory.certificates {
+        string(shape, "layer.certificate.site".into(), cert.site.len());
+        string(shape, "layer.certificate.rule".into(), cert.rule.len());
+        string(shape, "layer.certificate.identity".into(), cert.identity.as_str().len());
+    }
+    vector::<String>(shape, "layer.outcomes.vector".into(), inventory.outcome_comparison.len());
+    for outcome in &inventory.outcome_comparison { string(shape, "layer.outcome".into(), outcome.len()); }
+}
 fn manifest_shape(shape: &mut Vec<ExpectedGrowth>, manifest: &OwnedCompositionV2) {
     string(shape, "manifest.business".into(), manifest.business.as_str().len());
     vector::<Digest>(shape, "manifest.layers.vector".into(), manifest.layers.len());
@@ -137,7 +213,15 @@ fn expected_writer_shape(original: &ProjectSnapshot, change: &VerifiedChange) ->
         compatibility_shape(&mut fixed, &format!("{prefix}.compat"), &receipt.initialized_compatibility);
     }
     let manifest = change.writer_manifest_for_test().expect("actual owned writer manifest");
+    let layer = change.writer_layer_for_test();
+    let record = change.writer_adoption_inputs_for_test().is_none();
+    if !record {
+        if let Some(layer) = layer { layer_shape(&mut fixed, layer); }
+    }
     manifest_shape(&mut fixed, manifest);
+    if record {
+        if let Some(layer) = layer { layer_shape(&mut fixed, layer); }
+    }
     let append = change.writer_adoption_inputs_for_test().map(|(report, graph, initial)| {
         if initial {
             let ids: Vec<_> = graph.decisions.iter().filter(|d| d.status == DecisionStatus::Active
@@ -223,6 +307,33 @@ fn assert_receipts(original: &ProjectSnapshot, committed: &ProjectSnapshot, chan
     };
     assert_eq!(stored, manifest);
     assert_eq!(stored.identity().unwrap(), manifest.identity().unwrap());
+    if let Some(layer) = change.writer_layer_for_test() {
+        let key = layer.identity().unwrap();
+        let installed = if change.writer_adoption_inputs_for_test().is_some() {
+            state.layers.get(&key).unwrap()
+        } else {
+            state.rehearsals.values().find(|r| r.recorded_by == change.plan().id)
+                .unwrap().layer.as_ref().unwrap()
+        };
+        assert_eq!(installed, layer);
+        assert_eq!(installed.identity().unwrap(), key);
+        let request = &installed.request;
+        let body = &installed.inventory.structure;
+        let authored = &request.inventory.sources.edits;
+        let endpoints: Vec<_> = body.edits.iter().flat_map(|edit| [&edit.before, &edit.after]).collect();
+        eprintln!("WRITER_LAYER authored={} derived={} auxiliary={} selected={} excluded={} common={} common_paths={} writers={} writer_paths={} writer_fields={} writer_types={} changes={} change_types={} certificates={} outcomes={} derived_roots={} derived_paths={}",
+            authored.len(), body.edits.len(), request.auxiliary.len(),
+            match &request.population { ScopePopulation::SelectedUnfinished { records } => records.len(), _ => 0 },
+            request.excluded_records.len(), body.common_statements.len(),
+            body.common_statements.iter().filter(|s| !s.before.is_empty() && !s.after.is_empty()).count(),
+            body.writers.len(), body.writers.iter().filter(|w| !w.path.is_empty()).count(),
+            body.writers.iter().filter(|w| w.field.is_some()).count(),
+            body.writers.iter().filter(|w| w.value_type.is_some()).count(),
+            body.changes.len(), body.changes.iter().filter(|c| c.before_type.is_some() || c.after_type.is_some()).count(),
+            installed.inventory.certificates.len(), installed.inventory.outcome_comparison.len(),
+            endpoints.iter().filter(|e| e.root.is_some()).count(),
+            endpoints.iter().filter(|e| !e.list_path.is_empty()).count());
+    }
     let edits: Vec<_> = stored.correspondences.iter().flat_map(|c| c.sources.edits.iter()).collect();
     let endpoints: Vec<_> = edits.iter().flat_map(|edit| [&edit.before, &edit.after]).collect();
     eprintln!("WRITER_MANIFEST layers={} previous={} correspondences={} edits={} endpoints={} paths={} kinds={} previous_endpoints={} next_endpoints={} roots={} reference_roots={}",
@@ -294,8 +405,13 @@ fn run_writer_allocation_controls(
             assert!(manifest.correspondences.is_empty());
         }
         let labels: &[&str] = match route {
-            "choice_record" => &["manifest.layers.vector", "manifest.operation"],
-            "choice_activate" => &["new.decisions.vector", "new.compat.records.vector",
+            "choice_record" => &["manifest.layers.vector", "manifest.operation",
+                "layer.request.sources.edits.vector", "layer.request.auxiliary.vector",
+                "layer.structure.writers.vector", "layer.certificates.vector", "layer.outcome"],
+            "choice_activate" => &["layer.structure.edits.before.root.type.entity",
+                "layer.structure.common.before", "layer.structure.writer.field",
+                "layer.structure.changes.vector", "layer.certificate.identity",
+                "new.decisions.vector", "new.compat.records.vector",
                 "new.compat.records.id", "new.compat.fields.vector", "new.compat.fields.entity",
                 "new.adoptions.append"],
             "evolution" => &["retained.adoptions.vector", "retained.0.decisions.vector",
