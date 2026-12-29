@@ -222,6 +222,14 @@ impl VerifiedChange {
             _ => None,
         }
     }
+    #[cfg(test)]
+    pub(crate) fn writer_rehearsal_compatibility_for_test(&self) -> Option<&CompatibilityReport> {
+        match &self.authority {
+            ChangeAuthority::Owned(owned) if matches!(&owned.mode, OwnedChoiceMode::Record(_)) =>
+                Some(owned.prepared.writer_compatibility_for_test()),
+            _ => None,
+        }
+    }
     pub fn report(&self) -> &CheckReport {
         &self.report
     }

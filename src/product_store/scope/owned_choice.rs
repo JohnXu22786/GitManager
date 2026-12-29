@@ -173,12 +173,18 @@ impl PreparedOwnedScopedChangeV2 {
                 Some(cx) => self.layer.clone_for_owned_writer(cx)?,
                 None => self.layer.clone(),
             }),
-            initialization: Some(match writer_allocations {
+            initialization: Some(match writer_allocations.as_deref_mut() {
                 Some(cx) => self.initialization.clone_for_owned_writer(cx)?,
                 None => self.initialization.clone(),
             }),
-            compatibility: self.compatibility.clone(),
-            recorded_by: plan.id.clone(),
+            compatibility: match writer_allocations.as_deref_mut() {
+                Some(cx) => owned_wire::clone_compatibility_for_owned_writer(&self.compatibility, cx)?,
+                None => self.compatibility.clone(),
+            },
+            recorded_by: match writer_allocations {
+                Some(cx) => crate::product_alloc::try_copy_str(&plan.id, cx, crate::product_alloc::AllocationSite::String)?,
+                None => plan.id.clone(),
+            },
             recorded_revision: self.initialization.adoption_revision,
             witnesses,
         })

@@ -6,7 +6,7 @@ use crate::product_runtime::LocalRuntime;
 use crate::product_store::{scope::{MetadataAddition, OwnedAdoptionV2, OwnedCompositionV2, OwnedInitializationV2,
     CommonFactAction, CommonFactCertificate, CommonFactPhase, CommonFactPhaseKind, CommonFactSpan,
     OwnedAuxiliary, OwnedCommonStatement, OwnedImplementationCorrespondenceV2,
-    OwnedLayerV2, OwnedProjectionDestination, OwnedProjectionRecipe, OwnedSpanEdit, OwnedSpanEndpoint, OwnedStatementKind, OwnedStructuralChange,
+    OwnedLayerV2, OwnedProjectionDestination, OwnedProjectionRecipe, OwnedRehearsalV2, OwnedSpanEdit, OwnedSpanEndpoint, OwnedStatementKind, OwnedStructuralChange,
     OwnedWriter, ScopePopulation},
     PointerCodecFailure, ProductStore, ProjectSnapshot, StoreError};
 use std::{ffi::OsString, mem::size_of, num::NonZeroUsize, path::Path};
@@ -370,6 +370,31 @@ fn initialization_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, init: &Ow
         string(shape, format!("{prefix}.{name}"), digest.as_str().len());
     }
 }
+fn rehearsal_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, receipt: &OwnedRehearsalV2) {
+    let mut nested = Vec::new();
+    manifest_shape(&mut nested, &receipt.manifest);
+    shape.extend(nested.drain(..).map(|mut growth| {
+        growth.label = format!("{prefix}.{}", growth.label);
+        growth
+    }));
+    string(shape, format!("{prefix}.seed"), receipt.seed.as_str().len());
+    if let Some(layer) = &receipt.layer {
+        layer_shape(&mut nested, layer);
+        shape.extend(nested.drain(..).map(|mut growth| {
+            growth.label = format!("{prefix}.{}", growth.label);
+            growth
+        }));
+    }
+    if let Some(init) = &receipt.initialization {
+        initialization_shape(shape, &format!("{prefix}.init"), init);
+    }
+    compatibility_shape(shape, &format!("{prefix}.compat"), &receipt.compatibility);
+    string(shape, format!("{prefix}.recorded_by"), receipt.recorded_by.len());
+    for (id, digest) in &receipt.witnesses {
+        string(shape, format!("{prefix}.witness.id"), id.len());
+        string(shape, format!("{prefix}.witness.digest"), digest.as_str().len());
+    }
+}
 fn original_initializations(snapshot: &ProjectSnapshot) -> &[OwnedInitializationV2] {
     snapshot.owned_scope().map(|s| s.initializations.as_slice()).unwrap_or(&[])
 }
@@ -398,6 +423,13 @@ fn expected_writer_shape(original: &ProjectSnapshot, change: &VerifiedChange) ->
         }
         compatibility_shape(&mut fixed, &format!("{prefix}.compat"), &receipt.initialized_compatibility);
     }
+    if let Ok(scope) = original.owned_scope() {
+        for (index, (key, receipt)) in scope.rehearsals.iter().enumerate() {
+            let prefix = format!("retained.rehearsal.{index}");
+            string(&mut fixed, format!("{prefix}.key"), key.as_str().len());
+            rehearsal_shape(&mut fixed, &prefix, receipt);
+        }
+    }
     let manifest = change.writer_manifest_for_test().expect("actual owned writer manifest");
     let layer = change.writer_layer_for_test();
     let record = change.writer_adoption_inputs_for_test().is_none();
@@ -415,6 +447,10 @@ fn expected_writer_shape(original: &ProjectSnapshot, change: &VerifiedChange) ->
             assert!(retained_initializations.is_empty());
             vector::<OwnedInitializationV2>(&mut fixed, "new.initializations.append".into(), 1);
         }
+    }
+    if let Some(report) = change.writer_rehearsal_compatibility_for_test() {
+        compatibility_shape(&mut fixed, "new.rehearsal.compat", report);
+        string(&mut fixed, "new.rehearsal.recorded_by".into(), change.plan().id.len());
     }
     let append = change.writer_adoption_inputs_for_test().map(|(report, graph, initial)| {
         if initial {
@@ -492,6 +528,49 @@ fn assert_receipts(original: &ProjectSnapshot, committed: &ProjectSnapshot, chan
     }
     let manifest = change.writer_manifest_for_test().unwrap();
     let state = committed.owned_scope().unwrap();
+    let old_rehearsals = original.owned_scope().ok().map(|scope| &scope.rehearsals);
+    let old_rehearsal_count = old_rehearsals.map_or(0, |receipts| receipts.len());
+    if let Some(receipts) = old_rehearsals {
+        for (index, (key, receipt)) in receipts.iter().enumerate() {
+            assert_eq!(*key, receipt.identity().unwrap());
+            assert_eq!(state.rehearsals.get(key), Some(receipt));
+            assert!(receipt.layer.is_some() && receipt.initialization.is_some());
+            assert!(!receipt.witnesses.is_empty());
+            eprintln!("WRITER_REHEARSAL retained_index={} key={} recorded_by={} revision={} layer={} initialization={} compat_records={} compat_events={} compat_fields={} compat_issues={} witnesses={}",
+                index, key.as_str(), receipt.recorded_by, receipt.recorded_revision,
+                receipt.layer.is_some(), receipt.initialization.is_some(),
+                receipt.compatibility.retained_records.len(), receipt.compatibility.retained_events.len(),
+                receipt.compatibility.retained_fields.len(), receipt.compatibility.issues.len(), receipt.witnesses.len());
+        }
+    }
+    match (change.writer_rehearsal_compatibility_for_test(), change.writer_adoption_inputs_for_test()) {
+        (Some(report), None) => {
+            assert_eq!(state.rehearsals.len(), old_rehearsal_count + 1);
+            let (key, receipt) = state.rehearsals.iter().find(|(_, receipt)| receipt.recorded_by == change.plan().id).unwrap();
+            assert_eq!(&receipt.compatibility, report);
+            assert_eq!(receipt.recorded_by, change.plan().id);
+            assert_eq!(*key, receipt.identity().unwrap());
+            assert!(receipt.layer.is_some() && receipt.initialization.is_some());
+            assert!(!receipt.witnesses.is_empty());
+            eprintln!("WRITER_REHEARSAL new key={} recorded_by={} revision={} layer={} initialization={} compat_records={} compat_events={} compat_fields={} compat_issues={} witnesses={}",
+                key.as_str(), receipt.recorded_by, receipt.recorded_revision, receipt.layer.is_some(), receipt.initialization.is_some(),
+                receipt.compatibility.retained_records.len(), receipt.compatibility.retained_events.len(),
+                receipt.compatibility.retained_fields.len(), receipt.compatibility.issues.len(), receipt.witnesses.len());
+        }
+        (None, Some((_, _, true))) => {
+            let receipts = old_rehearsals.unwrap();
+            assert_eq!(receipts.len(), 2);
+            assert_eq!(&state.rehearsals, receipts);
+            assert!(receipts.values().any(|r| r.recorded_by == "record-one"));
+            assert!(receipts.values().any(|r| r.recorded_by == "record-two"));
+        }
+        (None, Some((_, _, false))) => {
+            assert_eq!(old_rehearsal_count, 0, "real archived transition fixture has no pending rehearsal");
+            assert!(state.rehearsals.is_empty());
+            eprintln!("WRITER_REHEARSAL retained_count=0 transition=true");
+        }
+        _ => panic!("unexpected rehearsal owner in selected writer route"),
+    }
     let old_inits = original_initializations(original);
     assert_eq!(&state.initializations[..old_inits.len()], old_inits);
     let init = match (change.writer_initialization_for_test(), change.writer_adoption_inputs_for_test()) {
@@ -668,14 +747,17 @@ fn run_writer_allocation_controls(
             assert!(manifest.correspondences.is_empty());
         }
         let labels: &[&str] = match route {
-            "choice_record" => &["new.init.additions.vector", "new.init.addition.id", "new.init.auxiliary.vector",
+            "choice_record" => &["new.rehearsal.compat.records.vector", "new.rehearsal.recorded_by",
+                "new.init.additions.vector", "new.init.addition.id", "new.init.auxiliary.vector",
                 "manifest.layers.vector", "manifest.operation",
                 "layer.request.sources.edits.vector", "layer.lifecycle.before.expr.box",
                 "layer.request.auxiliary.vector", "layer.structure.writers.vector", "layer.certificates.vector",
                 "layer.projections.vector", "layer.projection.host_type.box",
                 "layer.actions.vector", "layer.action.guards.vector", "layer.action.phases.vector",
                 "layer.phase.edit", "layer.outcome"],
-            "choice_activate" => &["new.init.aux.field.id", "new.initializations.append",
+            "choice_activate" => &["retained.rehearsal.0.key", "retained.rehearsal.0.init.additions.vector",
+                "retained.rehearsal.1.compat.records.vector", "retained.rehearsal.1.witness.digest",
+                "new.init.aux.field.id", "new.initializations.append",
                 "layer.structure.edits.before.root.type.entity",
                 "layer.structure.common.before", "layer.structure.writer.field",
                 "layer.structure.changes.vector", "layer.certificate.identity",

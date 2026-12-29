@@ -619,6 +619,24 @@ impl OwnedRehearsalV2 {
     pub fn identity(&self) -> Result<Digest> {
         identity("owned-scope-rehearsal/2", self)
     }
+
+    // Actual retained receipt owners use the writer allocation context.
+    // The witness map's BTreeMap node allocation remains the legacy owner.
+    fn clone_for_owned_writer(&self, cx: &mut crate::product_alloc::AllocationContext) -> Result<Self> {
+        Ok(Self {
+            version: self.version,
+            manifest: self.manifest.clone_for_owned_writer(cx)?,
+            seed: self.seed.try_copy_with(cx)?,
+            layer: self.layer.as_ref().map(|layer| layer.clone_for_owned_writer(cx)).transpose()?,
+            initialization: self.initialization.as_ref().map(|init| init.clone_for_owned_writer(cx)).transpose()?,
+            compatibility: clone_compatibility_for_owned_writer(&self.compatibility, cx)?,
+            recorded_by: writer_copy_string(&self.recorded_by, cx)?,
+            recorded_revision: self.recorded_revision,
+            witnesses: self.witnesses.iter().map(|(id, digest)| {
+                Ok((writer_copy_string(id, cx)?, digest.try_copy_with(cx)?))
+            }).collect::<Result<BTreeMap<_, _>>>()?,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -675,7 +693,11 @@ impl OwnedScopeStateV2 {
             compositions: self.compositions.clone(),
             initializations: writer_copy_vec(&self.initializations, cx, OwnedInitializationV2::clone_for_owned_writer)?,
             adoptions: writer_copy_vec(&self.adoptions, cx, OwnedAdoptionV2::clone_for_owned_writer)?,
-            rehearsals: self.rehearsals.clone(),
+            // Keys and receipts are copied fallibly in canonical order; the
+            // BTreeMap nodes themselves still allocate through the legacy map.
+            rehearsals: self.rehearsals.iter().map(|(key, receipt)| {
+                Ok((key.try_copy_with(cx)?, receipt.clone_for_owned_writer(cx)?))
+            }).collect::<Result<BTreeMap<_, _>>>()?,
             correspondences: self.correspondences.clone(),
         })
     }
