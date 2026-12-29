@@ -66,6 +66,78 @@ pub(crate) fn locked_retained_matches_for_test() -> (usize, usize) {
     LOCKED_RETAINED_MATCHES.with(std::cell::Cell::get)
 }
 
+// Test-only observations of the existing production call boundaries. Pointer
+// identity is diagnostic evidence only, never a substitute for archive equality.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedSnapshotBorrowStage { Entry, BeforeCurrent, AfterCurrent }
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetainedSnapshotBorrow {
+    pub call: usize,
+    pub scene_index: usize,
+    pub locked: bool,
+    pub stage: RetainedSnapshotBorrowStage,
+    pub same_snapshot: bool,
+    pub context_address: usize,
+    pub current_address: usize,
+    // Program, adoption, event, layer, decision counts; no graph clone.
+    pub shape: (usize, usize, usize, Option<usize>, usize),
+}
+#[cfg(test)]
+thread_local! {
+    static RETAINED_SNAPSHOT_BORROWS: RefCell<Option<(usize, Vec<RetainedSnapshotBorrow>)>> =
+        const { RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn with_retained_snapshot_borrows_for_test<T>(run: impl FnOnce() -> T) -> (T, Vec<RetainedSnapshotBorrow>) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) { RETAINED_SNAPSHOT_BORROWS.with(|v| {v.borrow_mut().take();}); }
+    }
+    RETAINED_SNAPSHOT_BORROWS.with(|v| {
+        assert!(v.borrow().is_none());
+        v.replace(Some((0, Vec::new())));
+    });
+    let _clear = Clear;
+    let result = run();
+    let observations = RETAINED_SNAPSHOT_BORROWS.with(|v| v.borrow_mut().take().unwrap().1);
+    (result, observations)
+}
+#[cfg(test)]
+struct RetainedBorrowObserver { call: Option<usize>, locked: bool, scene_index: usize }
+#[cfg(test)]
+fn retained_snapshot_borrow_for_test(context: &ScopedExecutionContext, current: &ProjectSnapshot, locked: bool, scene_index: usize) -> RetainedBorrowObserver {
+    let call = RETAINED_SNAPSHOT_BORROWS.with(|v| {
+        v.borrow_mut().as_mut().map(|(next, _)| { *next += 1; *next })
+    });
+    let observer = RetainedBorrowObserver { call, locked, scene_index };
+    observer.record(RetainedSnapshotBorrowStage::Entry, context, current);
+    observer
+}
+#[cfg(test)]
+impl RetainedBorrowObserver {
+    fn record(&self, stage: RetainedSnapshotBorrowStage, context: &ScopedExecutionContext, current: &ProjectSnapshot) {
+        if let Some(call) = self.call {
+            let context_snapshot = context.current_snapshot();
+            let layers = match &current.scope {
+                crate::product_store::scope::ScopeEnvelope::OwnedV2(state) => Some(state.layers.len()),
+                _ => None,
+            };
+            let observation = RetainedSnapshotBorrow {
+                call, scene_index: self.scene_index, locked: self.locked, stage,
+                same_snapshot: std::ptr::eq(context_snapshot, current),
+                context_address: context_snapshot as *const ProjectSnapshot as usize,
+                current_address: current as *const ProjectSnapshot as usize,
+                shape: (current.programs.len(), current.adoptions.len(), current.data.events.len(), layers, current.decisions.decisions.len()),
+            };
+            RETAINED_SNAPSHOT_BORROWS.with(|v| {
+                if let Some((_, observations)) = v.borrow_mut().as_mut() { observations.push(observation); }
+            });
+        }
+    }
+}
+
 pub(crate) use bundle::upgrade_bundle_binding;
 pub(crate) use bundle::validate_bundle_with_archive;
 pub use bundle::{validate_bundle, IntentionBundle};
@@ -528,36 +600,40 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         target: &CapturedProgram,
         graph: &DecisionGraph,
         id: &str,
-        context: &mut ScopedExecutionContext,
+        context: &ScopedExecutionContext,
         scene_index: usize,
         decision_scenes: &'a [AcceptedScene],
         retained_archive: &mut Option<archive::RetainedArchive<'a>>,
         locked: Option<&crate::product_store::LockedCurrent<'_>>,
     ) -> Result<(RunEvidence, Vec<ScopeContext>, ScenarioSpec)> {
-        let current = context.current_snapshot().clone();
+        let current = context.current_snapshot();
+        #[cfg(test)]
+        let borrowed_observer = retained_snapshot_borrow_for_test(context, current, locked.is_some(), scene_index);
         let token = if current.decisions.decisions.contains(decision) {
             if retained_archive.is_none() {
                 *retained_archive = Some(self.archive.retained_archive(
-                    &current,
+                    current,
                     decision,
                     decision_scenes,
                 )?);
             }
             self.archive.retained_scene_from_archive(
-                &current,
+                current,
                 decision,
                 scene,
                 scene_index,
                 retained_archive.as_ref().expect("retained archive was prepared"),
             )?
         } else {
-            self.archive.retained_scene(&current, decision, scene)?
+            self.archive.retained_scene(current, decision, scene)?
         };
+        #[cfg(test)]
+        borrowed_observer.record(RetainedSnapshotBorrowStage::BeforeCurrent, context, current);
         #[cfg(test)]
         if locked.is_some() { locked_retained_boundary_for_test(LockedRetainedBoundaryForTest::BeforeCurrent); }
         #[cfg(test)]
         let exact_matches = ProductStore::locked_current_matches_for_test();
-        if !self.archive.matches_current(&current, locked)? {
+        if !self.archive.matches_current(current, locked)? {
             return Err(invalid("retained scene snapshot changed"));
         }
         #[cfg(test)]
@@ -589,8 +665,10 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             locked_retained_boundary_for_test(LockedRetainedBoundaryForTest::AfterCurrent);
         }
         #[cfg(test)]
+        borrowed_observer.record(RetainedSnapshotBorrowStage::AfterCurrent, context, current);
+        #[cfg(test)]
         let exact_matches = ProductStore::locked_current_matches_for_test();
-        if !self.archive.matches_current(&current, locked)? {
+        if !self.archive.matches_current(current, locked)? {
             return Err(invalid("saved work changed during retained scene replay"));
         }
         #[cfg(test)]
@@ -607,12 +685,12 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         &self, store: &ProductStore, expected: &ProjectSnapshot, decision: &ScopedDecision,
     ) -> Result<RunEvidence> {
         let scenes = self.archive.accepted_scenes(decision)?;
-        let mut context = ScopedExecutionContext::committed(expected)?;
+        let context = ScopedExecutionContext::committed(expected)?;
         store.with_locked_current_for_test(|locked, current| {
             assert_eq!(current, expected);
             self.execute_retained_owned_scene(
                 decision, &scenes[0], current.program()?, &current.decisions, "retained-boundary-test",
-                &mut context, 0, &scenes, &mut None, Some(locked),
+                &context, 0, &scenes, &mut None, Some(locked),
             ).map(|(run, _, _)| run)
         })
     }

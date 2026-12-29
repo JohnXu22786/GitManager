@@ -585,9 +585,49 @@ fn historical_initial_loan_genuine_middle_events() {
     assert_eq!(std::fs::read(fixture.dir.path().join("store/CURRENT")).unwrap(), fixture.pointer);
 }
 
+fn assert_retained_snapshot_borrow_trace(observations: &[RetainedSnapshotBorrow]) -> (usize, usize) {
+    use RetainedSnapshotBorrowStage::*;
+    assert!(!observations.is_empty(), "actual retained replay route must be reached");
+    let mut calls = 0;
+    let mut completed_locked = 0;
+    for group in observations.chunk_by(|a,b| a.call == b.call) {
+        calls += 1;
+        let first = group.first().unwrap();
+        assert_eq!(first.call, calls);
+        let stages: Vec<_> = group.iter().map(|observation|observation.stage).collect();
+        assert!([&[Entry][..], &[Entry,BeforeCurrent][..], &[Entry,BeforeCurrent,AfterCurrent][..]].contains(&stages.as_slice()));
+        if first.locked && stages == [Entry,BeforeCurrent,AfterCurrent] {completed_locked += 1;}
+        for observation in group {
+            assert!(observation.same_snapshot);
+            assert_eq!(observation.context_address, observation.current_address);
+            assert_eq!(observation.current_address, first.current_address);
+            assert_eq!(observation.shape, first.shape);
+            assert_eq!(observation.scene_index, first.scene_index);
+            assert_eq!(observation.locked, first.locked);
+        }
+        eprintln!("P5_RETAINED_SNAPSHOT_BORROW call={} scene={} locked={} shape={:?} stages={:?} context_ptr_equal=true",
+            first.call, first.scene_index, first.locked, first.shape, stages);
+    }
+    (calls, completed_locked)
+}
+
+fn assert_single_retained_snapshot_borrow(
+    observations: &[RetainedSnapshotBorrow], snapshot: &product_store::ProjectSnapshot,
+    stages: &[RetainedSnapshotBorrowStage],
+) {
+    assert_eq!(assert_retained_snapshot_borrow_trace(observations).0, 1);
+    assert_eq!(observations.iter().map(|o| o.stage).collect::<Vec<_>>(), stages);
+    let expected = (snapshot.programs.len(), snapshot.adoptions.len(), snapshot.data.events.len(),
+        Some(snapshot.owned_scope().unwrap().layers.len()), snapshot.decisions.decisions.len());
+    assert!(observations.iter().all(|o| o.locked && o.scene_index == 0 && o.shape == expected));
+}
+
 #[test]
 fn combined_transition_reuse_genuine_route() {
-    let fixture = ordinary_prefix_history_fixture(OrdinaryPrefixHistory::ThreeZero);
+    let (fixture, observations) = with_retained_snapshot_borrows_for_test(||
+        ordinary_prefix_history_fixture(OrdinaryPrefixHistory::ThreeZero));
+    let (calls, completed_locked) = assert_retained_snapshot_borrow_trace(&observations);
+    assert!(calls > 1 && completed_locked > 1, "real multi-scene locked replays must borrow their contexts");
     fixture.current.assert_combined_transition_reuse_for_test(false);
     assert_eq!(fixture.store.load().unwrap(), fixture.current);
     assert_eq!(std::fs::read(fixture.dir.path().join("store/CURRENT")).unwrap(), fixture.pointer);
@@ -673,13 +713,17 @@ fn completed_intervals_exact_original_source_derive_cost() {
     let (before_count, after_count) = product_decisions::locked_retained_matches_for_test();
     let previous_matches = ProductStore::locked_current_matches_for_test();
     let (checked_seed, checked_all) = product_store::scope::checked_retained_replay_counts();
-    let current=engine(&store).adopt(&store,&install).unwrap();
+    let (current, observations)=with_retained_snapshot_borrows_for_test(||
+        engine(&store).adopt(&store,&install).unwrap());
+    let (calls, completed_locked)=assert_retained_snapshot_borrow_trace(&observations);
+    assert!(calls > 1 && completed_locked > 1);
     assert!(ProductStore::locked_current_matches_for_test() > previous_matches,
         "the production transition must confirm live CURRENT using the locked comparison");
     let (retained_before, retained_after) = product_decisions::locked_retained_matches_for_test();
     assert!(retained_before > before_count && retained_after > after_count,
         "the retained scene must physically confirm exact CURRENT on both sides of replay");
     assert_eq!(retained_before - before_count, retained_after - after_count);
+    assert_eq!(completed_locked, retained_after - after_count);
     let (after_seed, after_all) = product_store::scope::checked_retained_replay_counts();
     assert!(after_seed > checked_seed);
     assert!(after_all - checked_all > after_seed - checked_seed,
@@ -843,7 +887,10 @@ fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
     let witness = path.join(format!("extension-{}.json", decision.witness.as_str()));
     let accepted = std::fs::read(&witness).unwrap();
     let runner = engine(&store);
-    let baseline = runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap();
+    use RetainedSnapshotBorrowStage::{Entry, BeforeCurrent as BorrowBefore, AfterCurrent as BorrowAfter};
+    let (baseline, observations) = with_retained_snapshot_borrows_for_test(||
+        runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap());
+    assert_single_retained_snapshot_borrow(&observations, &current, &[Entry, BorrowBefore, BorrowAfter]);
     assert_eq!(baseline.state, EvidenceState::Observed);
     assert_eq!(baseline.origin, ExecutionOrigin::ProductionRuntime);
     assert!(!baseline.trace.is_empty() && !baseline.observations.is_empty());
@@ -870,7 +917,7 @@ fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
             &accepted
         } else { &committed };
         let restore = actual_file.clone();
-        let error = with_locked_retained_boundary_hook_for_test(
+        let (error, observations) = with_retained_snapshot_borrows_for_test(|| with_locked_retained_boundary_hook_for_test(
             move |point| {
                 let mut phases = hit.borrow_mut();
                 assert!(!phases.contains(&point), "one authentic replay reaches each phase at most once");
@@ -880,8 +927,15 @@ fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
                 }
             },
             || runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap_err(),
-        );
+        ));
         use LockedRetainedBoundaryForTest::*;
+        let borrow_stages: &[RetainedSnapshotBorrowStage] = match boundary {
+            WitnessRead => &[Entry],
+            BeforeCurrent => &[Entry, BorrowBefore],
+            AfterCurrent => &[Entry, BorrowBefore, BorrowAfter],
+            ObservedReplay => unreachable!("not an injected comparison boundary"),
+        };
+        assert_single_retained_snapshot_borrow(&observations, &current, borrow_stages);
         let wanted: &[LockedRetainedBoundaryForTest] = match boundary {
             WitnessRead => &[WitnessRead],
             BeforeCurrent => &[WitnessRead, BeforeCurrent],
@@ -903,7 +957,9 @@ fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
             LockedRetainedBoundaryForTest::ObservedReplay => unreachable!(),
         }
         unchanged();
-        let retry = runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap();
+        let (retry, observations) = with_retained_snapshot_borrows_for_test(||
+            runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap());
+        assert_single_retained_snapshot_borrow(&observations, &current, &[Entry, BorrowBefore, BorrowAfter]);
         assert_eq!(retry, baseline, "restoring the real archive/pointer exactly reproduces observed replay evidence");
         unchanged();
     }
