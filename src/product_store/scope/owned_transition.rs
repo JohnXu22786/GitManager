@@ -15,6 +15,8 @@ pub(crate) struct LockedArchivePolicy<'gate> {
     execution: &'gate VerifiedOwnedTransitionExecution,
 }
 use std::mem::size_of;
+#[cfg(test)]
+use std::mem::size_of_val;
 use super::owned_continuation::comparison_payment;
 const LOCKED_ARCHIVE_TRANSPORT_PAYMENT: u64 = comparison_payment(64, [
     (size_of::<LockedArchivePolicy<'_>>(), 4),
@@ -728,6 +730,7 @@ impl ProductStore {
         verify_retry: V,
         validated_candidate: &mut Option<ValidatedOwnedSnapshot>,
         writer_allocations: &mut crate::product_alloc::AllocationContext,
+        registry_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<FaultPoint>,
     ) -> Result<ProjectSnapshot>
     where
@@ -771,7 +774,12 @@ impl ProductStore {
         }
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::Regenerate);
-        let mut meter = ProofMeter::new(prepared.budget, prepared.cancelled.clone())?;
+        let mut raw_meter = ProofMeter::new(prepared.budget, prepared.cancelled.clone())?;
+        #[cfg(test)]
+        let external_registry_cursor=registry_allocations as *const _;
+        let mut meter=raw_meter.loan_registry_allocations(registry_allocations);
+        #[cfg(test)]
+        let _arena_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_registry_cursor,&meter.registry_allocations);
         if let Some(token) = &secondary {
             meter.watch_cancellation(token);
         }
@@ -912,12 +920,14 @@ impl ProductStore {
             let mut check = OwnedPolicyCheck {
                 execution: &fresh.execution,
                 registry,
-                meter: &mut meter,
+                meter: &mut *meter,
             };
             let locked_current = if fresh.is_withdrawal() { None } else {
                 self.locked_current(&_lock, &current, current_proof)
             };
-            super::with_bundle_candidate(&next, || verify(
+            #[cfg(test)]
+            let candidate_callback_bytes=size_of_val(&verify_candidate);
+            let verify_bundle=|| verify(
                 &current,
                 &fresh,
                 decisions,
@@ -928,7 +938,15 @@ impl ProductStore {
                 &mut verify_candidate,
                 validated_candidate,
                 locked_current.as_ref(),
-            ))?;
+            );
+            #[cfg(test)]
+            if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="combined_transition_reuse_genuine_route"){
+                eprintln!("P5_REGISTRY_REAL_CALLBACK_LAYOUT candidate={} bundle={} capsule={} option={} check={} transport={} selector={}",
+                    candidate_callback_bytes,size_of_val(&verify_bundle),size_of::<LockedArchivePolicy<'_>>(),
+                    size_of::<Option<LockedArchivePolicy<'_>>>(),size_of::<OwnedPolicyCheck<'_>>(),
+                    LOCKED_ARCHIVE_TRANSPORT_PAYMENT,LOCKED_ARCHIVE_SELECTOR_PAYMENT);
+            }
+            super::with_bundle_candidate(&next, verify_bundle)?;
             verify_candidate(&mut check)?;
         }
         #[cfg(test)]
@@ -961,10 +979,10 @@ impl ProductStore {
         meter.charge(0)?;
         #[cfg(test)]
         adoption_diagnostic::phase(adoption_diagnostic::Phase::Save);
-        let result = self.save_after_applied_transition_with_checkpoint(
-            &next,
-            validated_registry,
-            || {
+        // The existing checkpoint still borrows a raw ProofMeter, not the
+        // registry loan or its external context.
+        let meter:&mut ProofMeter=&mut *meter;
+        let checkpoint=|| {
                 #[cfg(test)]
                 match fault {
                     Some(FaultPoint::CancelPrimaryBeforePointer) => {
@@ -981,9 +999,13 @@ impl ProductStore {
                 #[cfg(test)]
                 adoption_diagnostic::phase(adoption_diagnostic::Phase::Pointer);
                 meter.charge(0)
-            },
-            #[cfg(test)]
-            fault,
+            };
+        #[cfg(test)]
+        if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="combined_transition_reuse_genuine_route"){
+            eprintln!("P5_REGISTRY_REAL_CHECKPOINT_LAYOUT bytes={} raw_meter_ref={}",size_of_val(&checkpoint),size_of::<&mut ProofMeter>());
+        }
+        let result = self.save_after_applied_transition_with_checkpoint(
+            &next, validated_registry, checkpoint, #[cfg(test)] fault,
         );
         match result {
             Ok(()) => Ok(next),

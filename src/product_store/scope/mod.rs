@@ -176,6 +176,17 @@ pub(super) fn verify_snapshot_with_heterogeneous_allocations<'a>(
     owner_allocations: &mut crate::product_alloc::AllocationContext,
     heterogeneous_allocations: &mut crate::product_alloc::AllocationContext,
 ) -> Result<Option<ValidatedOwnedArchive<'a>>> {
+    verify_snapshot_with_registry_allocations(snapshot, allocations, owner_allocations,
+        heterogeneous_allocations, &mut crate::product_alloc::AllocationContext::new())
+}
+
+pub(super) fn verify_snapshot_with_registry_allocations<'a>(
+    snapshot: &'a ProjectSnapshot,
+    allocations: &mut crate::product_alloc::AllocationContext,
+    owner_allocations: &mut crate::product_alloc::AllocationContext,
+    heterogeneous_allocations: &mut crate::product_alloc::AllocationContext,
+    registry_allocations: &mut crate::product_alloc::AllocationContext,
+) -> Result<Option<ValidatedOwnedArchive<'a>>> {
     match snapshot.current_scope()? {
         family::CurrentScope::ScalarV1(_) => {
             verify::validate(snapshot)?;
@@ -193,7 +204,11 @@ pub(super) fn verify_snapshot_with_heterogeneous_allocations<'a>(
             std::mem::swap(&mut meter.history_allocations, allocations);
             std::mem::swap(&mut meter.owner_allocations, owner_allocations);
             std::mem::swap(&mut meter.heterogeneous_allocations, heterogeneous_allocations);
+            std::mem::swap(&mut meter.registry_allocations, registry_allocations);
+            #[cfg(test)]
+            let _arena_cursor = crate::product_alloc::bind_arena_cursor_for_test(registry_allocations as *const _,&meter.registry_allocations);
             let reconstructed = owned_persist::reconstruct_persisted_history(snapshot, &mut meter);
+            std::mem::swap(&mut meter.registry_allocations, registry_allocations);
             std::mem::swap(&mut meter.heterogeneous_allocations, heterogeneous_allocations);
             std::mem::swap(&mut meter.owner_allocations, owner_allocations);
             std::mem::swap(&mut meter.history_allocations, allocations);
@@ -203,6 +218,10 @@ pub(super) fn verify_snapshot_with_heterogeneous_allocations<'a>(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn registry_proof_node_bytes_for_test()->usize{
+    owned_persist::ArenaProofMap::node_bytes_for_test()
+}
 #[cfg(test)]
 pub(crate) fn with_program_append_oracle_for_test<T>(body: impl FnOnce() -> T) -> T {
     owned_persist::with_program_append_oracle_for_test(body)
@@ -1254,15 +1273,21 @@ pub(super) fn verify_transition_after_apply(
     step: &TraceStep,
     request: &Digest,
     current_registry: Option<&ValidatedOwnedRegistry>,
+    registry_allocations: &mut crate::product_alloc::AllocationContext,
 ) -> Result<Option<ValidatedOwnedRegistry>> {
     if !matches!(&before.scope, ScopeEnvelope::OwnedV2(_)) {
         verify_transition(before, after)?;
         return Ok(None);
     }
-    let mut meter = ProofMeter::new(
+    let mut raw_meter = ProofMeter::new(
         common_fact_admission::ProofBudget::default(),
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
     )?;
+    #[cfg(test)]
+    let external_registry_cursor=registry_allocations as *const _;
+    let mut meter=raw_meter.loan_registry_allocations(registry_allocations);
+    #[cfg(test)]
+    let _arena_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_registry_cursor,&meter.registry_allocations);
     let Some(evidence) = owned_replay::AppliedTransitionEvidence::new(
         before, after, operation, step, request, &mut meter,
     )? else {

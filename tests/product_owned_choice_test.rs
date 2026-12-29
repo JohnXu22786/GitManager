@@ -942,20 +942,24 @@ fn distinct_historical_intentions_and_pending_terminal_history_survive_real_comm
 }
 #[test]
 fn two_prospectives_survive_later_work_and_exact_pending_resolution() {
-    two_prospectives_fixture(writer_allocations::WriterControls::None);
+    two_prospectives_fixture(writer_allocations::WriterControls::None, false);
 }
 
 #[test]
 fn owned_writer_allocations_real_choice_routes() {
-    two_prospectives_fixture(writer_allocations::WriterControls::Legacy);
+    two_prospectives_fixture(writer_allocations::WriterControls::Legacy, false);
 }
 
 #[test]
 fn owned_writer_adoption_allocations_real_choice_route() {
-    two_prospectives_fixture(writer_allocations::WriterControls::Structural);
+    two_prospectives_fixture(writer_allocations::WriterControls::Structural, false);
 }
 
-fn two_prospectives_fixture(writer_controls: writer_allocations::WriterControls) {
+#[test]
+fn owned_registry_proof_arena_real_cold_and_apply_refusals(){
+    two_prospectives_fixture(writer_allocations::WriterControls::None, true);
+}
+fn two_prospectives_fixture(writer_controls: writer_allocations::WriterControls, registry_controls:bool) {
     let (_dir, store, a, b) = setup_operable();
     let scalar = store.load().unwrap();
     IntentArchive::new(ProductStore::open(_dir.path().join("store")).unwrap())
@@ -1097,6 +1101,10 @@ fn two_prospectives_fixture(writer_controls: writer_allocations::WriterControls)
     assert!(later.recorded_revision <= committed_basis.revision);
 
     let path = backup.path().join("restored");
+    if registry_controls {
+        assert_real_registry_arena_cold_apply_refusals(&path,&after);
+        return;
+    }
     let cold = || ProductStore::open(&path).unwrap();
     let current_path = path.join("CURRENT");
     let current_before = std::fs::read(&current_path).unwrap();
@@ -1273,6 +1281,143 @@ fn two_prospectives_fixture(writer_controls: writer_allocations::WriterControls)
     }
     eprintln!("HISTORICAL_REHEARSAL_IDS total={total} markers={markers:?} history_growths={} json_growths={} owner_growths={}",
         measured_history.growth_requests(), measured_json.growth_requests(), measured_owner.growth_requests());
+}
+
+fn registry_arena_physical(root:&std::path::Path)->std::collections::BTreeMap<String,Vec<u8>>{
+    std::fs::read_dir(root).unwrap().map(|entry|entry.unwrap()).filter_map(|entry|{
+        let name=entry.file_name().into_string().unwrap();
+        if name==".write.lock"{return None;}
+        assert!(entry.file_type().unwrap().is_file());
+        Some((name,std::fs::read(entry.path()).unwrap()))
+    }).collect()
+}
+
+fn assert_real_registry_arena_cold_apply_refusals(path:&std::path::Path,expected:&product_store::ProjectSnapshot){
+    use product_alloc::{AllocationContext,AllocationFailureKind,AllocationSite,with_arena_growths_for_test};
+    use product_store::{PointerCodecFailure,StoreError};
+    let physical=registry_arena_physical(path);
+    let node_bytes=registry_proof_node_bytes_for_test();
+    let cold=||ProductStore::open(path).unwrap();
+    let load=|handle:&ProductStore,cx:&mut AllocationContext|{
+        let (mut history,mut json,mut owner,mut heterogeneous)=(AllocationContext::new(),AllocationContext::new(),AllocationContext::new(),AllocationContext::new());
+        let (result,trace)=with_arena_growths_for_test(cx,|cx|handle.load_with_registry_allocation_contexts(&mut history,&mut json,&mut owner,&mut heterogeneous,cx));
+        (result,trace,[history.growth_requests(),json.growth_requests(),owner.growth_requests(),heterogeneous.growth_requests()])
+    };
+    let mut baseline=AllocationContext::new();
+    let (loaded,trace,old_streams)=load(&cold(),&mut baseline);
+    assert_eq!(loaded.unwrap(),*expected);
+    // Exact prior logs from the original two-prospective cold fixture.
+    assert_eq!(old_streams,[20,53690,41,6]);
+    assert_eq!(trace.len(),baseline.growth_requests());
+    assert!(trace.len()>=2);
+    assert!(trace.iter().any(|m|m.bytes>=node_bytes*2));
+    for (i,marker) in trace.iter().enumerate(){
+        assert_eq!(marker.ordinal,i+1);
+        assert!(marker.succeeded && marker.stage=="insert" && marker.site==AllocationSite::OrderedMap);
+        assert_eq!(marker.bytes%node_bytes,0);
+        assert!((marker.bytes/node_bytes).is_power_of_two());
+        for sticky in [false,true]{
+            let handle=cold();
+            let mut fault=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(marker.ordinal).unwrap(),sticky);
+            let (result,actual,_)=load(&handle,&mut fault);
+            let failure=match result{
+                Err(StoreError::PointerCodec(PointerCodecFailure::Allocation(failure)))=>failure,
+                other=>panic!("real registry arena failed to refuse: {other:?}"),
+            };
+            assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,marker.site,Some(marker.bytes)));
+            assert_eq!(fault.growth_requests(),marker.ordinal);
+            assert_eq!(fault.first_failure(),Some(failure));
+            assert_eq!(&actual[..i],&trace[..i]);
+            assert_eq!(actual.len(),i+1);
+            assert_eq!((actual[i].ordinal,actual[i].stage,actual[i].site,actual[i].bytes,actual[i].succeeded),
+                (marker.ordinal,marker.stage,marker.site,marker.bytes,false));
+            assert_eq!(registry_arena_physical(path),physical);
+            let mut fresh=AllocationContext::new();
+            let retry=if sticky{&mut fresh}else{&mut fault};
+            let offset=retry.growth_requests();
+            let (result,reached,streams)=load(&handle,retry);
+            assert_eq!(result.unwrap(),*expected);
+            assert_eq!(streams,old_streams);
+            assert_eq!(reached.len(),trace.len());
+            for (a,b) in reached.iter().zip(&trace){
+                assert_eq!((a.ordinal-offset,a.stage,a.site,a.bytes,a.succeeded),(b.ordinal,b.stage,b.site,b.bytes,b.succeeded));
+            }
+            assert_eq!(retry.growth_requests(),offset+trace.len());
+            assert_eq!(registry_arena_physical(path),physical);
+        }
+    }
+    eprintln!("P5_REGISTRY_ARENA_COLD old_streams={old_streams:?} node={node_bytes} actual_growths={trace:?} physical_unchanged=true");
+
+    // Fork exact genuine saved bytes to independent rooted stores. Every
+    // attempt starts from the same activated/pending proof history, then
+    // warms only its own cache before the actual apply verification.
+    let fork=||{
+        let dir=tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let root=dir.path().join("store");
+        std::fs::create_dir(&root).unwrap();
+        for (name,bytes) in &physical {std::fs::write(root.join(name),bytes).unwrap();}
+        let handle=ProductStore::open(&root).unwrap();
+        assert_eq!(handle.load().unwrap(),*expected);
+        assert_eq!(registry_arena_physical(&root),physical);
+        (dir,handle)
+    };
+    let input=invoke("add",[("title".into(),DataValue::Text{value:"registry arena append".into()})].into());
+    let operation="registry-arena-real-apply";
+    let apply=|handle:&ProductStore,cx:&mut AllocationContext|with_arena_growths_for_test(cx,|cx|
+        handle.apply_with_registry_allocations_for_test(expected.revision,operation,&input,RuntimeLimits::default(),cx));
+    let (_dir,control)=fork();
+    let mut cx=AllocationContext::new();
+    let (result,clone_trace)=apply(&control,&mut cx);
+    let committed=result.unwrap();
+    assert_eq!(committed.revision,expected.revision+1);
+    assert_eq!(committed.data.events.len(),expected.data.events.len()+1);
+    assert_eq!(clone_trace.len(),cx.growth_requests());
+    assert_eq!(clone_trace.first().unwrap().stage,"clone-backing");
+    assert!(clone_trace[1..].len()>=2);
+    assert_eq!(clone_trace[0].bytes,(clone_trace.len()-1)*node_bytes);
+    assert!(clone_trace[1..].iter().all(|m|m.stage=="clone-key" && m.site==AllocationSite::String && m.bytes==64));
+    assert!(clone_trace.iter().all(|m|m.succeeded));
+    for (i,marker) in clone_trace.iter().enumerate(){
+        let (dir,handle)=fork();
+        let root=dir.path().join("store");
+        let mut fault=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(marker.ordinal).unwrap(),false);
+        let (result,actual)=apply(&handle,&mut fault);
+        let failure=match result{
+            Err(StoreError::PointerCodec(PointerCodecFailure::Allocation(failure)))=>failure,
+            other=>panic!("warm registry clone did not refuse: {other:?}"),
+        };
+        assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,marker.site,Some(marker.bytes)));
+        assert_eq!(fault.first_failure(),Some(failure));
+        assert_eq!(fault.growth_requests(),marker.ordinal);
+        assert_eq!(actual.len(),i+1);
+        assert_eq!(&actual[..i],&clone_trace[..i]);
+        assert_eq!((actual[i].ordinal,actual[i].stage,actual[i].site,actual[i].bytes,actual[i].succeeded),
+            (marker.ordinal,marker.stage,marker.site,marker.bytes,false));
+        assert_eq!(registry_arena_physical(&root),physical);
+        assert_eq!(handle.load().unwrap(),*expected);
+        assert!(!handle.load().unwrap().operations.contains_key(operation));
+        let (result,reached)=apply(&handle,&mut fault);
+        assert_eq!(result.unwrap(),committed);
+        assert_eq!(reached.len(),clone_trace.len());
+        for (a,b) in reached.iter().zip(&clone_trace){
+            assert_eq!((a.ordinal-marker.ordinal,a.stage,a.site,a.bytes,a.succeeded),
+                (b.ordinal,b.stage,b.site,b.bytes,b.succeeded));
+        }
+        assert_eq!(fault.growth_requests(),marker.ordinal+clone_trace.len());
+        assert_eq!(fault.first_failure(),Some(failure));
+        assert_eq!(ProductStore::open(&root).unwrap().load().unwrap(),committed);
+        let committed_bytes=registry_arena_physical(&root);
+        let committed_growths=fault.growth_requests();
+        let committed_failure=fault.first_failure();
+        let (retry,observed)=apply(&handle,&mut fault);
+        assert_eq!(retry.unwrap(),committed);
+        assert!(observed.is_empty());
+        assert_eq!(fault.growth_requests(),committed_growths);
+        assert_eq!(fault.first_failure(),committed_failure);
+        assert_eq!(registry_arena_physical(&root),committed_bytes);
+    }
+    eprintln!("P5_REGISTRY_ARENA_APPLY actual_warm_clone={clone_trace:?} exact_retry=true");
+    assert_eq!(registry_arena_physical(path),physical);
 }
 
 #[test]

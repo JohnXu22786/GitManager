@@ -111,7 +111,7 @@ fn meter(millis: u64) -> ProofMeter {
 }
 fn copy_registry(r: &ReconstructedOwned) -> ReconstructedOwned {
     ReconstructedOwned { snapshot: r.snapshot.clone(), recipes: r.recipes.clone(),
-        epochs: r.epochs.clone(), proofs: r.proofs.clone(), manifests: r.manifests.clone(),
+        epochs: r.epochs.clone(), proofs: r.proofs.try_clone_with(&mut crate::product_alloc::AllocationContext::new(), Digest::try_copy_with, Arc::clone).unwrap(), manifests: r.manifests.clone(),
         initializations: r.initializations.clone() }
 }
 pub(crate) fn selected(loan: &HistoricalInitialLoan<'_>, inner: &ReconstructedOwned,

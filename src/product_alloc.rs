@@ -9,6 +9,11 @@ pub use owned::try_box;
 #[path = "product_alloc/shared.rs"]
 mod shared;
 pub use shared::Shared;
+#[path = "product_alloc/avl_arena.rs"]
+mod avl_arena;
+pub(crate) use avl_arena::FallibleArenaMap;
+#[cfg(test)]
+pub(crate) use avl_arena::{with_arena_growths_for_test,bind_arena_cursor_for_test,observe_moved_arena_cursor_for_test,observe_restored_arena_cursor_for_test};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AllocationSite { Vector, Bytes, String, Formatting, OrderedMap, OrderedSet, Box }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -194,7 +194,7 @@ impl ProductStore {
                 assert!(capsule.is_some());
                 prefix = Some(prepared.budget.units - check.meter.remaining_units_for_test());
                 Err(StoreError::Invalid(SENTINEL.into()))
-            }, |_| panic!("not retry"), &mut None, &mut crate::product_alloc::AllocationContext::new(), None);
+            }, |_| panic!("not retry"), &mut None, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), None);
         assert_invalid(&result, SENTINEL);
         let prefix = prefix.unwrap();
         for extra in [0, 1] {
@@ -207,7 +207,7 @@ impl ProductStore {
                     assert!(capsule.is_some());
                     assert_eq!(check.meter.remaining_units_for_test(), 0);
                     Err(StoreError::Invalid(SENTINEL.into()))
-                }, |_| panic!("not retry"), &mut None, &mut crate::product_alloc::AllocationContext::new(), None);
+                }, |_| panic!("not retry"), &mut None, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), None);
             assert_eq!(reached, extra == 1);
             assert_invalid(&result, if extra == 1 { SENTINEL } else { FUEL });
             assert_eq!(self.root.read_and_sync("CURRENT", MAX_STORE_BYTES).unwrap(), pointer);

@@ -1491,11 +1491,12 @@ impl OwnedExecutionContext {
     ) -> Result<Self> {
         snapshot.validate()?;
         prepared.check_basis(snapshot)?;
+        let mut registry_allocations = crate::product_alloc::AllocationContext::new();
         let mut registry = match &snapshot.scope {
             ScopeEnvelope::ScalarV1(s) if *s == ScopeState::default() => {
                 owned_persist::ReconstructedOwned {
                     snapshot: canonical_digest(IdentityDomain::Data, snapshot)?,
-                    proofs: BTreeMap::new(),
+                    proofs: owned_persist::ArenaProofMap::new(),
                     recipes: BTreeMap::new(),
                     epochs: vec![],
                     manifests: BTreeMap::new(),
@@ -1504,14 +1505,17 @@ impl OwnedExecutionContext {
             }
             ScopeEnvelope::OwnedV2(_) => {
                 let mut meter = ProofMeter::new(prepared.budget, prepared.cancelled.clone())?;
-                owned_persist::reconstruct(snapshot, &mut meter)?
+                std::mem::swap(&mut meter.registry_allocations, &mut registry_allocations);
+                let result = owned_persist::reconstruct(snapshot, &mut meter);
+                std::mem::swap(&mut meter.registry_allocations, &mut registry_allocations);
+                result?
             }
             _ => return Err(err("owned preparation cannot enter scalar history")),
         };
         let id = revision(prepared.target())?;
         registry
             .proofs
-            .insert(id.clone(), prepared.execution.clone());
+            .try_insert(id.try_copy_with(&mut registry_allocations)?, prepared.execution.clone(), &mut registry_allocations)?;
         registry.recipes.insert(
             id.clone(),
             OwnedExecutionRecipe::Initial(prepared.execution.clone()),

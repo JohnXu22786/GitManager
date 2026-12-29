@@ -66,6 +66,34 @@ fn reconstruction_payments_enforce_exact_fit_and_refusal() {
 }
 
 #[test]
+fn proof_registry_arena_preserves_paid_layouts(){
+    type Prior=BTreeMap<Digest,Arc<PreparedOwnedPreview>>;
+    assert_eq!(size_of::<ArenaProofMap>(),size_of::<Prior>());
+    assert_eq!(std::mem::align_of::<ArenaProofMap>(),std::mem::align_of::<Prior>());
+    assert_eq!(size_of::<ReconstructedOwned>(),144);
+    assert_eq!(size_of::<Result<ReconstructedOwned>>(),152);
+    let empty=ArenaProofMap::new();
+    let prior=Prior::new();
+    let new_values=empty.values();
+    let prior_values=prior.values();
+    assert!(std::mem::size_of_val(&new_values)<=std::mem::size_of_val(&prior_values));
+    type Loan=super::common_fact_admission::RegistryAllocationLoan<'static>;
+    assert_eq!(size_of::<Loan>(),2*size_of::<&mut ProofMeter>());
+    let capture=crate::product_runtime::capture_meter_layout_for_test::<ProofMeter>();
+    assert_eq!((capture.3,capture.4),(297,432));
+    let meter=super::common_fact_admission::registry_meter_layout_for_test();
+    let node_bytes=ArenaProofMap::node_bytes_for_test();
+    assert_eq!(size_of::<ArenaProofMap>(),size_of::<Vec<u8>>());
+    eprintln!("P5_REGISTRY_ARENA_LAYOUT owner={} old_owner={} align={} node={} values={} old_values={} registry={} registry_result={} registry_finish={} transition_finish={} transition_output_result={} node_result={} key_result={} loan={} loan_align={} meter={:?} capture={:?}",
+        size_of::<ArenaProofMap>(),size_of::<Prior>(),std::mem::align_of::<ArenaProofMap>(),node_bytes,
+        std::mem::size_of_val(&new_values),std::mem::size_of_val(&prior_values),size_of::<ReconstructedOwned>(),
+        size_of::<Result<ReconstructedOwned>>(),size_of::<RegistryOnly>(),size_of::<TransitionFinish<'_>>(),
+        size_of::<Result<(ReconstructedOwned,Arc<VerifiedOwnedTransitionExecution>)>>(),
+        size_of::<std::result::Result<Option<Arc<PreparedOwnedPreview>>,crate::product_alloc::AllocationFailure>>(),
+        size_of::<std::result::Result<Digest,crate::product_alloc::AllocationFailure>>(),size_of::<Loan>(),std::mem::align_of::<Loan>(),meter,capture);
+}
+
+#[test]
 fn actual_reconstruction_layouts_cover_complete_headers() {
     // These independent 64-bit pins are also used by the route oracles below.
     // In particular, all four Result<Self::Output> transports include the
@@ -623,6 +651,7 @@ fn adopt_component(
             |_| panic!("not a retry"),
             &mut None,
             &mut crate::product_alloc::AllocationContext::new(),
+            &mut crate::product_alloc::AllocationContext::new(),
             None,
         )
         .unwrap();
@@ -1119,7 +1148,7 @@ fn original_errors_and_current_frame_remain_visible() {
                 adoption_revision: e.adoption_revision,
             })
             .collect(),
-        proofs: registry.proofs.clone(),
+        proofs: registry.proofs.try_clone_with(&mut crate::product_alloc::AllocationContext::new(), Digest::try_copy_with, Arc::clone).unwrap(),
         manifests: registry.manifests.clone(),
         initializations: registry.initializations.clone(),
     };

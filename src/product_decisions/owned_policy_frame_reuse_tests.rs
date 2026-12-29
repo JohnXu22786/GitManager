@@ -144,7 +144,7 @@ impl DecisionEngine<LocalRuntime> {
                 };
                 let dispatch = crate::product_store::scope::RecordContinuationDispatch { capture, run };
                 capsule.with_policy_frame_recorder(check, dispatch)
-            }, |_| panic!("fresh operation cannot enter retry"), &mut None, &mut crate::product_alloc::AllocationContext::new(), None));
+            }, |_| panic!("fresh operation cannot enter retry"), &mut None, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), None));
             Ok(())
         }).unwrap();
         let result = result.unwrap();

@@ -53,14 +53,26 @@ fn validate_interval_once(
     }
     Ok(())
 }
-#[derive(Clone)]
+pub(super) type ArenaProofMap = crate::product_alloc::FallibleArenaMap<Digest, Arc<PreparedOwnedPreview>>;
 pub(crate) struct ReconstructedOwned {
     pub snapshot: Digest,
     pub recipes: BTreeMap<Digest, OwnedExecutionRecipe>,
     pub epochs: Vec<OwnedProducerEpoch>,
-    pub proofs: BTreeMap<Digest, Arc<PreparedOwnedPreview>>,
+    pub proofs: ArenaProofMap,
     pub manifests: BTreeMap<Digest, OwnedCompositionV2>,
     pub initializations: BTreeMap<Digest, OwnedInitializationV2>,
+}
+impl ReconstructedOwned {
+    fn clone_for_update(&self, allocations:&mut crate::product_alloc::AllocationContext)->Result<Self>{
+        Ok(Self {
+            snapshot:self.snapshot.clone(),
+            recipes:self.recipes.clone(),
+            epochs:self.epochs.clone(),
+            proofs:self.proofs.try_clone_with(allocations,Digest::try_copy_with,Arc::clone)?,
+            manifests:self.manifests.clone(),
+            initializations:self.initializations.clone(),
+        })
+    }
 }
 pub(super) struct OwnedCaptureReuse {
     pub projections: Vec<OwnedProjectionRecipe>,
@@ -2821,7 +2833,7 @@ pub(super) fn append_verified_transition(
         .saturating_add(registry.proofs.len())
         .saturating_add(registry.epochs.len());
     meter.charge((shared_entries as u64).saturating_mul(64))?;
-    let mut registry = registry.clone();
+    let mut registry = registry.clone_for_update(&mut meter.registry_allocations)?;
     meter.charge(current.programs.len() as u64)?;
     meter.charge(3)?;
     let mut additions = [None::<&CapturedProgram>; 3];
@@ -3016,7 +3028,7 @@ pub(super) fn validate_appended_applied_transition(
     }
 
     owned_replay::validate_applied_event_append(recipe, before, snapshot, meter)?;
-    let mut registry = registry.clone();
+    let mut registry = registry.clone_for_update(&mut meter.registry_allocations)?;
     registry.snapshot = canonical_digest(IdentityDomain::Data, snapshot)?;
     Ok(registry)
 }
@@ -3090,7 +3102,7 @@ macro_rules! reconstruct_body {
         $snapshot: canonical_digest(IdentityDomain::Data, $snapshot)?,
         recipes: BTreeMap::new(),
         epochs: std::mem::take(&mut $meter.epoch_buffer),
-        proofs: BTreeMap::new(),
+        proofs: ArenaProofMap::new(),
         manifests: BTreeMap::new(),
         initializations: BTreeMap::new(),
     };
@@ -3175,7 +3187,7 @@ macro_rules! reconstruct_body {
 $($initial_slot)*
             $result
                 .proofs
-                .insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $initial.clone());
+                .try_insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $initial.clone(), &mut $meter.registry_allocations)?;
             OwnedExecutionRecipe::Initial($initial)
         } else {
             if receipt.initialization.is_some()
@@ -3426,7 +3438,7 @@ $($prospective_arc)*
         }
         if $result
             .proofs
-            .insert($proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $prepared)
+            .try_insert($proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $prepared, &mut $meter.registry_allocations)?
             .is_some()
         {
             return Err(err("prospective recipe aliases another executable"));

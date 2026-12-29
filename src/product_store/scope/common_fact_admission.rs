@@ -68,10 +68,67 @@ pub(crate) struct ProofMeter {
     // Actual variable-layout historical owners. Keep old digest and vector
     // growth streams independent; this context follows the live replay meter.
     pub(super) heterogeneous_allocations: crate::product_alloc::AllocationContext,
+    // Actual registry proof arena backing and clone-key ownership, independent of old streams.
+    pub(super) registry_allocations: crate::product_alloc::AllocationContext,
     protected_projections: BTreeMap<(Digest, u64, i32, Digest, Digest, Digest), DataValue>,
     #[cfg(test)]
     adoption_diagnostic: (u64, u8, u32, u8),
 }
+#[cfg(test)]
+pub(super) fn registry_meter_layout_for_test()->(usize,usize,usize,usize){
+    #[allow(dead_code)]
+    struct PriorProofMeter {
+    left: u64,
+    started: Instant,
+    millis: u64,
+    cancelled: Arc<AtomicBool>,
+    additional_cancelled: Option<Arc<AtomicBool>>,
+    source_continuations:
+        BTreeMap<Digest, (super::owned_continuation::VerifiedSourceContinuation, u64)>,
+    authenticated_reconstruction: bool,
+    predecessor: Option<Arc<super::owned_persist::ReconstructedOwned>>,
+    epoch_buffer: Vec<super::owned_epoch::OwnedProducerEpoch>,
+    // This is allocation refusal, not a second proof-work budget. Nested
+    // reconstruction carries the cursor with the meter and restores it even
+    // on failure before the caller can retry.
+    history_allocations: crate::product_alloc::AllocationContext,
+    // Fixed digest key ownership during registry rebuild; independent of the
+    // historical row cursor and of the cumulative proof-work budget.
+    owner_allocations: crate::product_alloc::AllocationContext,
+    // Actual variable-layout historical owners. Keep old digest and vector
+    // growth streams independent; this context follows the live replay meter.
+    heterogeneous_allocations: crate::product_alloc::AllocationContext,
+    protected_projections: BTreeMap<(Digest, u64, i32, Digest, Digest, Digest), DataValue>,
+    #[cfg(test)]
+    adoption_diagnostic: (u64, u8, u32, u8),
+}
+    (std::mem::size_of::<PriorProofMeter>(), std::mem::size_of::<ProofMeter>(),
+     std::mem::align_of::<PriorProofMeter>(), std::mem::align_of::<ProofMeter>())
+}
+
+/// A caller's independent registry cursor lives in this exact meter until
+/// lexical scope exit. No enclosing callback, allocation or raw pointer.
+pub(super) struct RegistryAllocationLoan<'a> {
+    meter:&'a mut ProofMeter,
+    external:&'a mut crate::product_alloc::AllocationContext,
+}
+impl std::ops::Deref for RegistryAllocationLoan<'_> {
+    type Target=ProofMeter;
+    fn deref(&self)->&ProofMeter{self.meter}
+}
+impl std::ops::DerefMut for RegistryAllocationLoan<'_> {
+    fn deref_mut(&mut self)->&mut ProofMeter{self.meter}
+}
+impl Drop for RegistryAllocationLoan<'_> {
+    fn drop(&mut self){std::mem::swap(&mut self.meter.registry_allocations,self.external);}
+}
+impl ProofMeter {
+    pub(super) fn loan_registry_allocations<'a>(&'a mut self,external:&'a mut crate::product_alloc::AllocationContext)->RegistryAllocationLoan<'a>{
+        std::mem::swap(&mut self.registry_allocations,external);
+        RegistryAllocationLoan{meter:self,external}
+    }
+}
+
 impl ProofMeter {
     #[cfg_attr(test, track_caller)]
     pub(super) fn new(budget: ProofBudget, cancelled: Arc<AtomicBool>) -> AdmissionResult<Self> {
@@ -94,6 +151,7 @@ impl ProofMeter {
             history_allocations: crate::product_alloc::AllocationContext::new(),
             owner_allocations: crate::product_alloc::AllocationContext::new(),
             heterogeneous_allocations: crate::product_alloc::AllocationContext::new(),
+            registry_allocations: crate::product_alloc::AllocationContext::new(),
             predecessor: None,
             protected_projections: BTreeMap::new(),
             #[cfg(test)]
@@ -128,10 +186,18 @@ impl ProofMeter {
             history_allocations: crate::product_alloc::AllocationContext::new(),
             owner_allocations: crate::product_alloc::AllocationContext::new(),
             heterogeneous_allocations: crate::product_alloc::AllocationContext::new(),
+            registry_allocations: crate::product_alloc::AllocationContext::new(),
             predecessor: None, protected_projections: BTreeMap::new(),
             #[cfg(test)]
             adoption_diagnostic: self.adoption_diagnostic,
         };
+        #[cfg(test)]
+        {
+            let live=std::mem::replace(self,empty);
+            crate::product_alloc::observe_moved_arena_cursor_for_test(&self.registry_allocations,&live.registry_allocations);
+            live
+        }
+        #[cfg(not(test))]
         std::mem::replace(self, empty)
     }
     pub(super) fn watch_cancellation(&mut self, token: &Arc<AtomicBool>) {

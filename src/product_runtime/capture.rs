@@ -275,6 +275,11 @@ impl<'c,'v,'a,'s,H:ProjectionHost+?Sized> ProjectionCapture<'c,'v,'a,'s,H>{
     }
 }
 
+#[cfg(test)]
+pub(crate) fn capture_meter_layout_for_test<H:ProjectionHost>()->(usize,usize,usize,u64,u64){
+    (size_of::<CaptureHost<'_,H>>(),size_of::<ProjectionCapture<'_,'_,'_,'_,H>>(),
+        size_of::<ProjectionRow<'_,'_,'_,'_,'_,H>>(),ProjectionCapture::<H>::ENTRY,ProjectionRow::<H>::HEADER)
+}
 pub(crate) fn projection_capture_entry_units<H: ProjectionHost>() -> u64 {
     ProjectionCapture::<H>::ENTRY
 }

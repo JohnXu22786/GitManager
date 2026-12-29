@@ -2372,6 +2372,10 @@ pub(crate) fn merged_definition_data(
 
 // Capture-row API/payment controls are staged before the APIs exist.
 mod capture;
+#[cfg(test)]
+pub(crate) fn capture_meter_layout_for_test<H:ProjectionHost>()->(usize,usize,usize,u64,u64){
+    capture::capture_meter_layout_for_test::<H>()
+}
 pub(crate) fn projection_capture_entry_units<H: ProjectionHost>() -> u64 {
     capture::projection_capture_entry_units::<H>()
 }
