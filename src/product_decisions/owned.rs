@@ -227,22 +227,23 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         // Reject malformed pair before any recording can be prepared, in
         // addition to the candidate archive's independent final closure check.
         for scene in &scenes {
-            let mut original = scene.scenario().clone();
             let on_current = scene.program() == current.program()?;
-            if !on_current {
-                original.seed = current.data.clone();
-            }
-            let projected = prepared.original_frame(&current, &original)?;
+            let original_owned;
+            let original = if on_current {
+                scene.scenario()
+            } else {
+                let mut frame = scene.scenario().clone();
+                frame.seed = current.data.clone();
+                original_owned = frame;
+                &original_owned
+            };
+            let projected = prepared.original_frame(&current, original)?;
             if !on_current && scene.scenario() != &projected
-                || !scenes.iter().any(|other| {
-                    other.program()
-                        == if on_current {
-                            prepared.target()
-                        } else {
-                            current.program().expect("validated source")
-                        }
-                        && other.scenario() == if on_current { &projected } else { &original }
-                })
+                || archive::find_owned_pair_counterpart(
+                    &scenes,
+                    if on_current { prepared.target() } else { current.program().expect("validated source") },
+                    archive::OwnedPairFrame::Exact(if on_current { &projected } else { original }),
+                ).is_none()
             {
                 return Err(invalid("owned recording scene has no exact counterpart"));
             }

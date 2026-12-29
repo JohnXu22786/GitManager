@@ -1784,6 +1784,120 @@ fn simultaneous_owned_recordings_publish_at_most_one_checkpoint() {
         .unwrap();
 }
 #[test]
+fn owned_paired_witness_borrowed_counterparts_match_frozen_clone_oracle() {
+    let (dir, store, a, b) = setup_operable();
+    let root = dir.path().join("store");
+    let before = store.load().unwrap();
+    let p = prepared(&store, &a, &b, "paired-borrow-recipe");
+    let e = engine(&store);
+    let original = scenario(&store, "paired-borrow-frame", vec![SemanticInput::Observe {point:"result".into()}]);
+    let left = e.accept_owned_current_scene(&store, &p, &original, Disclosure::Synthetic).unwrap();
+    let right = e.accept_owned_scene(&store, &p, &original, Disclosure::Synthetic).unwrap();
+    assert_ne!(left.program(), right.program());
+    assert_ne!(left.scenario().seed, right.scenario().seed);
+    let real_scenes = vec![left.clone(), right.clone()];
+    assert_eq!(owned_pair_frozen_oracle_for_test(&real_scenes, right.program(), right.scenario()), (Some(1),Some(1)));
+    assert_eq!(owned_pair_frozen_oracle_for_test(&real_scenes, left.program(), right.scenario()), (None,Some(0)));
+    assert_eq!(owned_pair_frozen_oracle_for_test(&real_scenes, right.program(), left.scenario()), (None,Some(1)));
+    let duplicate_controls = vec![right.clone(),left.clone(),right.clone()];
+    // Test-only lookup controls: duplicated actual accepted bodies are not
+    // staged or asserted to be a valid distinct durable witness.
+    assert_eq!(owned_pair_frozen_oracle_for_test(&duplicate_controls, right.program(), right.scenario()), (Some(0),Some(0)));
+
+    let target = right.scenario();
+    let mut seed_only = target.clone();
+    seed_only.seed.generation += 1;
+    assert_eq!(owned_pair_frozen_oracle_for_test(&real_scenes, right.program(), &seed_only), (None,Some(1)));
+    // Independent frozen comparisons with single-field mutations. These
+    // intentionally changed input frames never become accepted or persisted.
+    let expected_count = right.observations().iter().find(|o|o.point=="result").unwrap().values["ready_count"].clone();
+    let validity = AcceptedProperty {
+        id:"observed-count".into(),description:"Actual observed result count".into(),
+        predicate:PropertyPredicate::Equal {
+            left:PropertyTerm::Observed {point:"result".into(),observable:"ready_count".into(),value_type:Type::Integer},
+            right:PropertyTerm::Literal {value_type:Type::Integer,value:expected_count},
+        },
+    };
+    let changes: [(&str, fn(&mut ScenarioSpec));7] = [
+        ("version",|v|v.version+=1),
+        ("id",|v|v.id.push_str("-changed")),
+        ("label",|v|v.label.push_str(" changed")),
+        ("session.view",|v|v.session.view.push_str("-changed")),
+        ("clock_day",|v|v.clock_day+=1),
+        ("random_seed",|v|v.random_seed+=1),
+        ("inputs",|v|v.inputs.push(SemanticInput::Observe {point:"extra".into()})),
+    ];
+    for (field,change) in changes {
+        let mut changed=target.clone();change(&mut changed);
+        assert_eq!(owned_pair_frozen_oracle_for_test(&real_scenes,right.program(),&changed),(None,None),"{field}");
+    }
+    let mut changed=target.clone();changed.validity.push(validity);
+    assert_eq!(owned_pair_frozen_oracle_for_test(&real_scenes,right.program(),&changed),(None,None),"validity");
+
+    // A separately executed, accepted but mismatched scenario must still
+    // fail the actual prepare route before creating or publishing any package.
+    let mut other=original.clone();
+    other.id="independent-other-frame".into();
+    let different=e.accept_owned_scene(&store,&p,&other,Disclosure::Synthetic).unwrap();
+    let physical = || std::fs::read_dir(&root).unwrap().map(|entry|entry.unwrap()).filter_map(|entry|{
+        let name=entry.file_name().into_string().unwrap();
+        if name=="CURRENT" || name.ends_with(".json") {
+            Some((name,std::fs::read(entry.path()).unwrap()))
+        }else{None}
+    }).collect::<std::collections::BTreeMap<_,_>>();
+    let prior_files=physical();
+    let (refused,failed_pair)=with_owned_pair_lookups_for_test(||e.prepare_owned_rehearsed_choice(
+        &store,p.clone(),choice(&p,"pending-borrow-pair",DecisionOutcome::Deferred),vec![left.clone(),different],
+        &[],"record-borrow-pair"));
+    assert!(matches!(refused,Err(DecisionError::Invalid(ref message)) if message=="owned recording scene has no exact counterpart"));
+    assert_eq!((failed_pair.exact_hits,failed_pair.exact_misses,failed_pair.except_seed_hits,failed_pair.except_seed_misses),(0,1,0,0));
+    assert_eq!(physical(),prior_files);
+    assert_eq!(store.load().unwrap(),before);
+
+    let (change,preparation)=with_owned_pair_lookups_for_test(||e.prepare_owned_rehearsed_choice(
+        &store,p.clone(),choice(&p,"pending-borrow-pair",DecisionOutcome::Deferred),real_scenes.clone(),
+        &[],"record-borrow-pair").unwrap());
+    assert_eq!((preparation.exact_hits,preparation.exact_misses),(2,0));
+    assert_eq!(store.load().unwrap(),before);
+    let (after,publication)=with_owned_pair_lookups_for_test(||e.adopt(&store,&change).unwrap());
+    assert_eq!(publication.exact_misses+publication.except_seed_misses,0);
+    assert!(publication.except_seed_hits>=2,"locked destination validation must reach actual borrowed archive pairing");
+    assert_eq!(after.data,before.data);
+    assert_eq!(after.active_revision,before.active_revision);
+    let state=after.owned_scope().unwrap();
+    assert!(state.layers.is_empty() && state.correspondences.is_empty());
+    assert_eq!(state.rehearsals.len(),1);
+    let (key,proof)=state.rehearsals.iter().next().unwrap();
+    assert_eq!(key,&proof.identity().unwrap());
+    let decision=after.decisions.decisions.iter().find(|d|d.id=="pending-borrow-pair").unwrap();
+    assert_eq!(decision.status,DecisionStatus::Pending);
+    assert_eq!(decision.scenarios,real_scenes.iter().map(|s|s.scenario().identity().unwrap()).collect::<Vec<_>>());
+    assert_eq!(proof.witnesses.get(&decision.id),Some(&decision.witness));
+    let empty: Vec<OwnedCorrespondenceV2> = vec![];
+    let old_recording=canonical_digest(IdentityDomain::Adoption,&("owned-rehearsal-recording/2",&(proof,&empty))).unwrap();
+    let old_request=canonical_digest(IdentityDomain::Adoption,&("owned-decision-recording/2",&(change.plan(),&after.decisions,old_recording))).unwrap();
+    let receipt=&after.operations["record-borrow-pair"];
+    assert_eq!(receipt.request,old_request);
+    assert_eq!(receipt.revision,after.revision);
+
+    let committed=physical();
+    let cold=ProductStore::open(&root).unwrap();
+    assert_eq!(cold.load().unwrap(),after);
+    let archive=IntentArchive::new(cold.clone());
+    let (bundle,export)=with_owned_pair_lookups_for_test(||archive.export_for(&after).unwrap());
+    assert!(export.except_seed_hits>=2 && export.except_seed_misses==0);
+    assert_eq!(archive.accepted_scenes(decision).unwrap(),real_scenes);
+    assert_eq!(canonical_bytes(&IntentArchive::new(store.clone()).export_for(&after).unwrap()).unwrap(), canonical_bytes(&bundle).unwrap());
+    let (retry,retry_lookup)=with_owned_pair_lookups_for_test(||engine(&cold).adopt(&cold,&change).unwrap());
+    assert_eq!(retry,after);
+    assert_eq!(retry.operations["record-borrow-pair"],*receipt);
+    assert!(retry_lookup.except_seed_hits>=2 && retry_lookup.except_seed_misses==0);
+    assert_eq!(physical(),committed);
+    assert_eq!(ProductStore::open(&root).unwrap().load().unwrap(),after);
+    eprintln!("P5_OWNED_PAIR_BORROW_ORACLE fields=8 seed_only=except_seed first_match=0 preprepare={preparation:?} mismatch={failed_pair:?} publication={publication:?} export={export:?} retry={retry_lookup:?} legacy_request_equal=true cold_physical_equal=true native_correspondences=0");
+}
+
+#[test]
 fn independently_real_but_mismatched_pairs_and_other_recipe_scenes_refuse() {
     let (_dir, store, a, b) = setup_operable();
     let before = store.load().unwrap();

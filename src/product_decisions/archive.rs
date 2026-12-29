@@ -447,6 +447,84 @@ pub(super) fn decode(bytes: &[u8], digest: &Digest) -> Result<Content> {
     Ok(object.content)
 }
 
+/// Exact counterpart membership or the same closed business input with only
+/// the separately authenticated seed omitted. No owner clone or new authority.
+#[derive(Clone, Copy)]
+pub(super) enum OwnedPairFrame<'a> {
+    Exact(&'a ScenarioSpec),
+    ExceptSeed(&'a ScenarioSpec),
+}
+impl OwnedPairFrame<'_> {
+    fn matches(self, candidate: &ScenarioSpec) -> bool {
+        match self {
+            Self::Exact(expected) => candidate == expected,
+            Self::ExceptSeed(expected) => {
+                let ScenarioSpec {version,id,label,seed:_,session,clock_day,random_seed,inputs,validity} = expected;
+                version == &candidate.version && id == &candidate.id && label == &candidate.label
+                    && session == &candidate.session && clock_day == &candidate.clock_day
+                    && random_seed == &candidate.random_seed && inputs == &candidate.inputs
+                    && validity == &candidate.validity
+            }
+        }
+    }
+}
+pub(super) fn find_owned_pair_counterpart<'scene>(
+    scenes: &'scene [AcceptedScene], expected_program: &CapturedProgram, frame: OwnedPairFrame<'_>,
+) -> Option<&'scene AcceptedScene> {
+    let matched = scenes.iter().find(|other| &other.program == expected_program && frame.matches(&other.scenario));
+    #[cfg(test)]
+    observe_owned_pair_lookup(frame, matched.is_some());
+    matched
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwnedPairLookupsForTest {
+    pub exact_hits:usize, pub exact_misses:usize, pub except_seed_hits:usize, pub except_seed_misses:usize,
+}
+#[cfg(test)]
+thread_local! {
+    static OWNED_PAIR_LOOKUPS: std::cell::Cell<Option<OwnedPairLookupsForTest>> = const {std::cell::Cell::new(None)};
+}
+#[cfg(test)]
+pub(crate) fn with_owned_pair_lookups_for_test<T>(run:impl FnOnce()->T)->(T,OwnedPairLookupsForTest) {
+    struct Clear;
+    impl Drop for Clear {fn drop(&mut self){OWNED_PAIR_LOOKUPS.with(|v|v.set(None));}}
+    OWNED_PAIR_LOOKUPS.with(|v|{assert!(v.get().is_none());v.set(Some(OwnedPairLookupsForTest::default()));});
+    let _clear=Clear;
+    let result=run();
+    (result,OWNED_PAIR_LOOKUPS.with(|v|v.get().unwrap()))
+}
+#[cfg(test)]
+fn observe_owned_pair_lookup(frame:OwnedPairFrame<'_>,hit:bool){
+    OWNED_PAIR_LOOKUPS.with(|v|if let Some(mut count)=v.get(){
+        match (frame,hit){
+            (OwnedPairFrame::Exact(_),true)=>count.exact_hits+=1,
+            (OwnedPairFrame::Exact(_),false)=>count.exact_misses+=1,
+            (OwnedPairFrame::ExceptSeed(_),true)=>count.except_seed_hits+=1,
+            (OwnedPairFrame::ExceptSeed(_),false)=>count.except_seed_misses+=1,
+        }
+        v.set(Some(count));
+    });
+}
+#[cfg(test)]
+pub(crate) fn owned_pair_frozen_oracle_for_test(
+    scenes:&[AcceptedScene],expected_program:&CapturedProgram,expected:&ScenarioSpec,
+)->(Option<usize>,Option<usize>){
+    let old_exact=scenes.iter().position(|other|&other.program==expected_program && &other.scenario==expected);
+    let old_except_seed=scenes.iter().position(|other|{
+        let mut frame=other.scenario.clone();
+        frame.seed=expected.seed.clone();
+        &other.program==expected_program && &frame==expected
+    });
+    let index=|matched:Option<&AcceptedScene>|matched.and_then(|scene|scenes.iter().position(|other|std::ptr::eq(other,scene)));
+    let exact=index(find_owned_pair_counterpart(scenes,expected_program,OwnedPairFrame::Exact(expected)));
+    let except_seed=index(find_owned_pair_counterpart(scenes,expected_program,OwnedPairFrame::ExceptSeed(expected)));
+    assert_eq!(exact,old_exact);
+    assert_eq!(except_seed,old_except_seed);
+    (exact,except_seed)
+}
+
 fn validate_owned_rehearsal_scenes(
     snapshot: &ProjectSnapshot,
     state: &crate::product_store::scope::OwnedScopeStateV2,
@@ -498,11 +576,12 @@ fn validate_owned_rehearsal_scenes(
                     "owned witness changed its original/initialized frame",
                 ));
             }
-            if !scenes.iter().any(|other| {
-                let mut frame = other.scenario.clone();
-                frame.seed = scene.scenario.seed.clone();
-                other.program != scene.program && frame == scene.scenario
-            }) {
+            let opposite = if &scene.program == before { after } else { before };
+            // The preceding membership guard closed the program pair. An
+            // identical before/after still cannot provide a distinct source.
+            if opposite == &scene.program
+                || find_owned_pair_counterpart(scenes, opposite, OwnedPairFrame::ExceptSeed(&scene.scenario)).is_none()
+            {
                 return Err(invalid("owned witness lacks its exact paired input frame"));
             }
         }

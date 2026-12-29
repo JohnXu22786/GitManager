@@ -25,6 +25,8 @@ use crate::product_store::scope::{
 };
 use crate::product_store::{PreparedAdoption, ProductStore, ProjectSnapshot, StoreError};
 pub use archive::IntentArchive;
+#[cfg(test)]
+pub(crate) use archive::{owned_pair_frozen_oracle_for_test, with_owned_pair_lookups_for_test};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
