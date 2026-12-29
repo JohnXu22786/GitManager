@@ -54,19 +54,20 @@ fn validate_interval_once(
     Ok(())
 }
 pub(super) type ArenaProofMap = crate::product_alloc::FallibleArenaMap<Digest, Arc<PreparedOwnedPreview>>;
+pub(super) type ArenaRecipeMap = crate::product_alloc::FallibleArenaMap<Digest, OwnedExecutionRecipe>;
 pub(crate) struct ReconstructedOwned {
     pub snapshot: Digest,
-    pub recipes: BTreeMap<Digest, OwnedExecutionRecipe>,
+    pub recipes: ArenaRecipeMap,
     pub epochs: Vec<OwnedProducerEpoch>,
     pub proofs: ArenaProofMap,
     pub manifests: BTreeMap<Digest, OwnedCompositionV2>,
     pub initializations: BTreeMap<Digest, OwnedInitializationV2>,
 }
 impl ReconstructedOwned {
-    fn clone_for_update(&self, allocations:&mut crate::product_alloc::AllocationContext)->Result<Self>{
+    fn clone_for_update(&self, allocations:&mut crate::product_alloc::AllocationContext, recipe_allocations:&mut crate::product_alloc::AllocationContext)->Result<Self>{
         Ok(Self {
             snapshot:self.snapshot.clone(),
-            recipes:self.recipes.clone(),
+            recipes:self.recipes.try_clone_with(recipe_allocations,Digest::try_copy_with,OwnedExecutionRecipe::clone)?,
             epochs:self.epochs.clone(),
             proofs:self.proofs.try_clone_with(allocations,Digest::try_copy_with,Arc::clone)?,
             manifests:self.manifests.clone(),
@@ -1119,6 +1120,11 @@ const HISTORICAL_TRANSITION_MATCH_PAYMENT: u64 = comparison_payment(64_u64.check
 // plus both Digest projections. This native logical envelope includes borrowed
 // node/edge/return handling, not allocation or copied key payloads. The caller's
 // full Rust Option/Result/guard transports are funded separately below.
+// Retain this native BTree envelope for the indexed AVL recipe registry.
+// At most 512 entries imply AVL height <=12 by N(h)=1+N(h-1)+N(h-2);
+// a visit has one strict Digest64 comparison and one selected child link.
+// The old envelope conservatively covers the measured bounded path; neither
+// it nor the old paid iterator/transport slots is repriced for the arena.
 const HISTORICAL_TRANSITION_LOOKUP_NATIVE_PAYMENT: u64 = {
     let max = MAX_ITEMS.checked_mul(2).expect("lookup inventory overflow");
     let mut quotient = max.checked_add(1).expect("lookup inventory overflow") / 2;
@@ -2833,7 +2839,7 @@ pub(super) fn append_verified_transition(
         .saturating_add(registry.proofs.len())
         .saturating_add(registry.epochs.len());
     meter.charge((shared_entries as u64).saturating_mul(64))?;
-    let mut registry = registry.clone_for_update(&mut meter.registry_allocations)?;
+    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations)?;
     meter.charge(current.programs.len() as u64)?;
     meter.charge(3)?;
     let mut additions = [None::<&CapturedProgram>; 3];
@@ -2920,7 +2926,7 @@ pub(super) fn append_verified_transition(
         return Err(err("appended transition receipts do not bind the regenerated recipe"));
     }
     let output = manifest.output.clone();
-    if registry.recipes.insert(output.clone(), OwnedExecutionRecipe::Transition(execution.clone())).is_some()
+    if registry.recipes.try_insert_copy_key(&output,&mut meter.recipe_allocations,Digest::try_copy_with,||OwnedExecutionRecipe::Transition(execution.clone()))?.is_some()
         || registry.manifests.insert(output.clone(), manifest.clone()).is_some()
         || registry.initializations.insert(output.clone(), execution.initialization.clone()).is_some()
     {
@@ -3028,7 +3034,7 @@ pub(super) fn validate_appended_applied_transition(
     }
 
     owned_replay::validate_applied_event_append(recipe, before, snapshot, meter)?;
-    let mut registry = registry.clone_for_update(&mut meter.registry_allocations)?;
+    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations)?;
     registry.snapshot = canonical_digest(IdentityDomain::Data, snapshot)?;
     Ok(registry)
 }
@@ -3100,7 +3106,7 @@ macro_rules! reconstruct_body {
     }
     let mut $result = ReconstructedOwned {
         $snapshot: canonical_digest(IdentityDomain::Data, $snapshot)?,
-        recipes: BTreeMap::new(),
+        recipes: ArenaRecipeMap::new(),
         epochs: std::mem::take(&mut $meter.epoch_buffer),
         proofs: ArenaProofMap::new(),
         manifests: BTreeMap::new(),
@@ -3303,7 +3309,7 @@ $($transition_slot)*
         }
         if $result
             .recipes
-            .insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, recipe)
+            .try_insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, recipe, &mut $meter.recipe_allocations)?
             .is_some()
         {
             return Err(err("ambiguous owned executable"));
@@ -3428,10 +3434,11 @@ $($prospective_slot)*
 $($prospective_arc)*
         if $result
             .recipes
-            .insert(
+            .try_insert(
                 $proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?,
                 OwnedExecutionRecipe::Initial($prepared.clone()),
-            )
+                &mut $meter.recipe_allocations,
+            )?
             .is_some()
         {
             return Err(err("prospective recipe aliases committed executable"));

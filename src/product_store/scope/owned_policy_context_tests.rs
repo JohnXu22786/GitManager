@@ -260,6 +260,7 @@ impl ProductStore {
             &mut None,
             &mut crate::product_alloc::AllocationContext::new(),
             &mut crate::product_alloc::AllocationContext::new(),
+            &mut crate::product_alloc::AllocationContext::new(),
             None,
         );
         assert!(reached, "the actual locked adoption callback must be reached");

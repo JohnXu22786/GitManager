@@ -110,7 +110,7 @@ fn meter(millis: u64) -> ProofMeter {
         Arc::new(AtomicBool::new(false))).unwrap()
 }
 fn copy_registry(r: &ReconstructedOwned) -> ReconstructedOwned {
-    ReconstructedOwned { snapshot: r.snapshot.clone(), recipes: r.recipes.clone(),
+    ReconstructedOwned { snapshot: r.snapshot.clone(), recipes: r.recipes.try_clone_with(&mut crate::product_alloc::AllocationContext::new(),Digest::try_copy_with,OwnedExecutionRecipe::clone).unwrap(),
         epochs: r.epochs.clone(), proofs: r.proofs.try_clone_with(&mut crate::product_alloc::AllocationContext::new(), Digest::try_copy_with, Arc::clone).unwrap(), manifests: r.manifests.clone(),
         initializations: r.initializations.clone() }
 }
@@ -184,11 +184,11 @@ pub(crate) fn selected(loan: &HistoricalInitialLoan<'_>, inner: &ReconstructedOw
     later.epochs.push(OwnedProducerEpoch { output: manifest.output.clone(), adoption_revision: 0 });
     assert!(loan.transition_donor(&later, manifest, completed, &mut meter(60_000)).unwrap().is_none());
     let mut missing_donor = copy_registry(loan.registry);
-    missing_donor.recipes.remove(&manifest.output);
+    missing_donor.recipes.remove_for_test(&manifest.output);
     let missing_loan = HistoricalInitialLoan { registry: &missing_donor, execution: loan.execution };
     assert!(missing_loan.transition_donor(inner, manifest, completed, &mut meter(60_000)).unwrap().is_none());
     let mut wrong_donor = copy_registry(loan.registry);
-    wrong_donor.recipes.insert(manifest.output.clone(), OwnedExecutionRecipe::Initial(donor.original.clone()));
+    wrong_donor.recipes.try_insert(manifest.output.clone(), OwnedExecutionRecipe::Initial(donor.original.clone()),&mut crate::product_alloc::AllocationContext::new()).unwrap();
     let wrong_loan = HistoricalInitialLoan { registry: &wrong_donor, execution: loan.execution };
     assert!(wrong_loan.transition_donor(inner, manifest, completed, &mut meter(60_000)).unwrap().is_none());
     for index in [0, 1] {
@@ -344,5 +344,87 @@ fn first_transition_lookup_bound_and_key_oracle() {
             assert_eq!(meter.charge(payment).is_ok(), exact);
             assert_eq!(meter.remaining_units_for_test(), if exact { 0 } else { available });
         }
+    }
+}
+
+#[test]
+fn avl_arena_digest_entries_preserve_native_order_and_bounds(){
+    use crate::product_alloc::{AllocationContext,FallibleArenaMap};
+    // N(h)=1+N(h-1)+N(h-2), leaf height1; derive the maximum
+    // possible path for each actual inventory. Each visited AVL node does
+    // one exact Digest comparison and at most one child edge. Conservatively
+    // count 32 noncomparison operations/node (including index/Option/return),
+    // more than the native logical traversal here, plus a 32-unit entry.
+    let digest=|n:usize|Digest::try_from(format!("{n:064x}")).unwrap();
+    for len in [0usize,1,10,11,70,71,430,431,512]{
+        let (mut h,mut prior,mut min)=(0usize,0usize,1usize);
+        while min<=len{h+=1;let next=1+prior+min;prior=min;min=next;}
+        assert!(h<=12);
+        let mut peak_open=0;
+        let mut peak_next=0;
+        for order in 0..4{
+            let mut indexes:Vec<_>=(0..len).collect();
+            if order==1{indexes.reverse();}
+            if order==2{indexes.sort_by_key(|n|if n%2==0{*n/2}else{len-*n/2});}
+            if order==3{
+                let mut state=1234567u64;
+                for i in (1..len).rev(){state=state.wrapping_mul(6364136223846793005).wrapping_add(1);indexes.swap(i,(state as usize)%(i+1));}
+            }
+            let mut arena=FallibleArenaMap::new();
+            let mut oracle=BTreeMap::new();
+            let mut cx=AllocationContext::new();
+            for i in indexes{
+                let key=digest(i*2);
+                assert_eq!(arena.try_insert(key.clone(),i,&mut cx).unwrap(),oracle.insert(key,i));
+            }
+            assert_eq!(arena.iter().collect::<Vec<_>>(),oracle.iter().collect::<Vec<_>>());
+            assert_eq!(arena.values().collect::<Vec<_>>(),oracle.values().collect::<Vec<_>>());
+            let (mut entries,open_edges)=arena.observed_iter_for_test();
+            peak_open=peak_open.max(open_edges);
+            assert!(open_edges<=h);
+            assert!(64+16*open_edges<=320);
+            let mut old=oracle.iter();
+            loop{
+                let (entry,edges)=entries.observed_next_for_test();
+                peak_next=peak_next.max(edges);
+                assert_eq!(entry,old.next());
+                assert!(edges<=h);
+                assert!(64+16*edges<=384);
+                if entry.is_none(){break;}
+            }
+            let (end,edges)=entries.observed_next_for_test();
+            assert!(end.is_none() && edges==0);
+            for query in 0..=len*2+1{
+                let key=digest(query);
+                let (actual,visited)=arena.observed_lookup_for_test(&key);
+                assert_eq!(actual,oracle.get_key_value(&key));
+                assert_eq!(arena.get(&key),oracle.get(&key));
+                assert_eq!(arena.contains_key(&key),oracle.contains_key(&key));
+                assert!(visited<=h);
+                assert!(32+visited as u64*(133+32)<=HISTORICAL_TRANSITION_LOOKUP_NATIVE_PAYMENT);
+                if let Some((stored,_))=actual{
+                    assert!(std::ptr::eq(stored,arena.iter().find(|(k,_)|*k==&key).unwrap().0));
+                }
+            }
+            if len>0{
+                let key=digest(0);
+                let before=arena.get_key_value(&key).unwrap().0.as_str().as_ptr();
+                let growths=cx.growth_requests();
+                assert_eq!(arena.try_insert(key.clone(),len,&mut cx).unwrap(),oracle.insert(key.clone(),len));
+                assert_eq!(arena.get_key_value(&key).unwrap().0.as_str().as_ptr(),before);
+                assert_eq!(cx.growth_requests(),growths);
+                assert_eq!(arena.iter().collect::<Vec<_>>(),oracle.iter().collect::<Vec<_>>());
+            }
+        }
+        // Each entry traversal follows a single monotone root path: open
+        // descends left; next follows right then left or ascends parent links.
+        // Per edge <=16 logical operations conservatively cover link Option
+        // tag, branch, index decode/bounds, node projection, child test,
+        // next-link read and assignment/loop. Entry/open fixed work <=64
+        // covers root/empty check, pointer/slice and result/remaining state,
+        // initial/final optional-link checks and return; maximum 12 edges
+        // therefore <=256, below old min open320 and next384 control floors.
+        assert!(64+16*h<=320 && 64+16*h<=384);
+        eprintln!("P5_RECIPE_ARENA_NATIVE_BOUND len={len} height_bound={h} lookup_envelope={} prior={HISTORICAL_TRANSITION_LOOKUP_NATIVE_PAYMENT} open_edges={peak_open} next_edges={peak_next} iter_envelope={} open_floor=320 next_floor=384",32+h as u64*(133+32),64+16*h);
     }
 }

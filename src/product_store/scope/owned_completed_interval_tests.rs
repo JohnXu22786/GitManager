@@ -206,7 +206,7 @@ pub(super) fn guard_cases(pair: &CompletedHistoricalIntervals<'_, '_>, registry:
         } else {state.prior_initial=Some(pair.initial.clone());}
     });
     let mut wrong=ReconstructedOwned {
-        snapshot:registry.snapshot.clone(),recipes:registry.recipes.clone(),epochs:registry.epochs.clone(),
+        snapshot:registry.snapshot.clone(),recipes:registry.recipes.try_clone_with(&mut crate::product_alloc::AllocationContext::new(),Digest::try_copy_with,OwnedExecutionRecipe::clone).unwrap(),epochs:registry.epochs.clone(),
         proofs:registry.proofs.try_clone_with(&mut crate::product_alloc::AllocationContext::new(), Digest::try_copy_with, Arc::clone).unwrap(),manifests:registry.manifests.clone(),initializations:registry.initializations.clone(),
     };
     wrong.epochs.swap(0,1);assert!(!completed_shape!(pair,&wrong));wrong.epochs.swap(0,1);

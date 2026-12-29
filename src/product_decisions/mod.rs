@@ -2150,7 +2150,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             ChangeAuthority::Owned(owned) =>
                 self.adopt_owned(store, change, owned, writer_allocations, None),
             ChangeAuthority::OwnedTransition(context) =>
-                self.adopt_owned_transition(store, change, context, writer_allocations, &mut crate::product_alloc::AllocationContext::new(), None),
+                self.adopt_owned_transition(store, change, context, writer_allocations, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), None),
             _ => Err(invalid("writer allocation helper requires verified owned authority")),
         }
     }
@@ -2159,7 +2159,15 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         &self, store:&ProductStore, change:&VerifiedChange, registry_allocations:&mut crate::product_alloc::AllocationContext,
     )->Result<ProjectSnapshot>{
         let ChangeAuthority::OwnedTransition(context)=&change.authority else {return Err(invalid("registry allocation helper requires verified transition"));};
-        self.adopt_owned_transition(store,change,context,&mut crate::product_alloc::AllocationContext::new(),registry_allocations,None)
+        self.adopt_owned_transition(store,change,context,&mut crate::product_alloc::AllocationContext::new(),registry_allocations,&mut crate::product_alloc::AllocationContext::new(),None)
+    }
+    #[cfg(test)]
+    pub(crate) fn adopt_with_recipe_allocations_for_test(
+        &self, store:&ProductStore, change:&VerifiedChange, registry_allocations:&mut crate::product_alloc::AllocationContext,
+        recipe_allocations:&mut crate::product_alloc::AllocationContext,
+    )->Result<ProjectSnapshot>{
+        let ChangeAuthority::OwnedTransition(context)=&change.authority else {return Err(invalid("recipe allocation helper requires verified transition"));};
+        self.adopt_owned_transition(store,change,context,&mut crate::product_alloc::AllocationContext::new(),registry_allocations,recipe_allocations,None)
     }
     #[cfg(test)]
     fn report_fresh_writer_growths_for_test(
@@ -2177,7 +2185,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         if let ChangeAuthority::OwnedTransition(transition) = &change.authority {
             let mut writer_allocations = crate::product_alloc::AllocationContext::new();
             let result = self.adopt_owned_transition(store,change,transition,
-                &mut writer_allocations, &mut crate::product_alloc::AllocationContext::new(), #[cfg(test)]None);
+                &mut writer_allocations, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), #[cfg(test)]None);
             #[cfg(test)]
             self.report_fresh_writer_growths_for_test("transition", &writer_allocations, &result);
             return result;

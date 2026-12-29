@@ -15,7 +15,10 @@ thread_local! {
     static ARENA_SELECTED_EXTERNAL: std::cell::Cell<Option<*const AllocationContext>> = const {std::cell::Cell::new(None)};
     static ARENA_FOREIGN_BINDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static ARENA_CURSOR: std::cell::Cell<Option<*const AllocationContext>> = const {std::cell::Cell::new(None)};
+    static ARENA_RESTORED_MOVES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
     static ARENA_MOVED_GROWTHS: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
+    static ENTRY_EDGES: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
+    static LOOKUP_VISITS: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
     static ROTATIONS: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
 }
 #[cfg(test)]
@@ -25,6 +28,7 @@ pub(crate) fn with_arena_growths_for_test<T>(cx:&mut AllocationContext,run:impl 
         ARENA_GROWTHS.with(|v|{v.borrow_mut().take();});
         ARENA_SELECTED_EXTERNAL.with(|v|v.set(None));
         ARENA_FOREIGN_BINDS.with(|v|v.set(0));
+        ARENA_RESTORED_MOVES.with(|v|v.set(0));
     }}
     ARENA_GROWTHS.with(|v|{assert!(v.borrow().is_none());v.replace(Some(Vec::new()));});
     let _clear=Clear;
@@ -76,9 +80,12 @@ pub(crate) fn observe_restored_arena_cursor_for_test(restored:&AllocationContext
     if ARENA_CURSOR.with(|v|v.get().is_some_and(|target|std::ptr::eq(target,restored))){
         let before=ARENA_MOVED_GROWTHS.with(|v|v.replace(None)).expect("actual observed replay meter move");
         assert_eq!(restored.growth_requests(),before);
+        ARENA_RESTORED_MOVES.with(|v|v.set(v.get()+1));
         eprintln!("P5_REGISTRY_CURSOR_RESTORE live_growths={} moved_growths=0",restored.growth_requests());
     }
 }
+#[cfg(test)]
+pub(crate) fn restored_arena_moves_for_test()->usize{ARENA_RESTORED_MOVES.with(|v|v.get())}
 #[cfg(test)]
 fn arena_work<T>(
     stage:&'static str,cx:&mut AllocationContext,
@@ -130,6 +137,30 @@ impl<K:Ord,V> FallibleArenaMap<K,V>{
             }
         }
         None
+    }
+    pub(crate) fn contains_key(&self,key:&K)->bool{self.get(key).is_some()}
+    pub(crate) fn get_key_value(&self,key:&K)->Option<(&K,&V)>{
+        let mut next=if self.nodes.is_empty(){None}else{link(0)};
+        while let Some(at)=next {
+            #[cfg(test)]
+            LOOKUP_VISITS.with(|v|if let Some(n)=v.get(){v.set(Some(n+1));});
+            let n=&self.nodes[index(at)];
+            match key.cmp(&n.key) {
+                Ordering::Equal=>return Some((&n.key,&n.value)),
+                Ordering::Less=>next=n.left,
+                Ordering::Greater=>next=n.right,
+            }
+        }
+        None
+    }
+    #[cfg(test)]
+    pub(crate) fn observed_lookup_for_test(&self,key:&K)->(Option<(&K,&V)>,usize){
+        struct Reset;
+        impl Drop for Reset{fn drop(&mut self){LOOKUP_VISITS.with(|v|v.set(None));}}
+        LOOKUP_VISITS.with(|v|assert!(v.replace(Some(0)).is_none()));
+        let _reset=Reset;
+        let found=self.get_key_value(key);
+        (found,LOOKUP_VISITS.with(|v|v.get().unwrap()))
     }
     fn height(&self,link:Link)->u8{link.map(|at|self.nodes[index(at)].height).unwrap_or(0)}
     fn update_height(&mut self,r:usize){
@@ -241,6 +272,17 @@ impl<K:Ord,V> FallibleArenaMap<K,V>{
         self.rebalance(link(parent));
         Ok(None)
     }
+    pub(crate) fn try_insert_copy_key(
+        &mut self,key:&K,cx:&mut AllocationContext,
+        copy:impl FnOnce(&K,&mut AllocationContext)->Result<K,AllocationFailure>,
+        value:impl FnOnce()->V,
+    )->Result<Option<V>,AllocationFailure>{
+        #[cfg(test)]
+        let key=arena_work("insert-key",cx,|cx|copy(key,cx))?;
+        #[cfg(not(test))]
+        let key=copy(key,cx)?;
+        self.try_insert(key,value(),cx)
+    }
     /// Copy actual backing storage once, preserving the source's physical
     /// topology. The caller supplies the real key and value ownership operations.
     pub(crate) fn try_clone_with(
@@ -262,10 +304,42 @@ impl<K:Ord,V> FallibleArenaMap<K,V>{
         }
         Ok(Self{nodes})
     }
+    pub(crate) fn iter(&self)->ArenaEntries<'_,K,V>{
+        let start=if self.nodes.is_empty(){None}else{Some(entry_leftmost(&self.nodes,0))};
+        ArenaEntries{nodes:&self.nodes,next:start.and_then(link),remaining:self.nodes.len()}
+    }
+    #[cfg(test)]
+    pub(crate) fn observed_iter_for_test(&self)->(ArenaEntries<'_,K,V>,usize){observe_entry_edges(||self.iter())}
     pub(crate) fn values(&self)->ArenaValues<'_,K,V>{
         let start=if self.nodes.is_empty(){None}else{Some(leftmost(&self.nodes,0))};
         ArenaValues{nodes:&self.nodes,next:start.and_then(link),remaining:self.nodes.len()}
     }
+    #[cfg(test)]
+    pub(crate) fn get_mut(&mut self,key:&K)->Option<&mut V>{
+        let mut next=if self.nodes.is_empty(){None}else{link(0)};
+        while let Some(at)=next {
+            let n=&self.nodes[index(at)];
+            match key.cmp(&n.key){
+                Ordering::Equal=>return Some(&mut self.nodes[index(at)].value),
+                Ordering::Less=>next=n.left,
+                Ordering::Greater=>next=n.right,
+            }
+        }
+        None
+    }
+    #[cfg(test)]
+    pub(crate) fn remove_for_test(&mut self,key:&K)->Option<V>{
+        let mut replacement=Self::new();
+        let mut removed=None;
+        let mut cx=AllocationContext::new();
+        for n in mem::take(&mut self.nodes){
+            if &n.key==key{removed=Some(n.value);}
+            else{replacement.try_insert(n.key,n.value,&mut cx).expect("fixture arena allocation");}
+        }
+        *self=replacement;
+        removed
+    }
+
 }
 fn next_capacity(cap:usize,cx:&mut AllocationContext)->Result<usize,AllocationFailure>{
     if cap==0{Ok(1)}else{cap.checked_mul(2).ok_or_else(||cx.record(AllocationFailureKind::CapacityOverflow,AllocationSite::OrderedMap,None))}
@@ -274,7 +348,62 @@ fn leftmost<K,V>(nodes:&[Node<K,V>],mut at:usize)->usize{
     while let Some(left)=nodes[at].left {at=index(left);}
     at
 }
+// Only the new entry iterator is instrumented; proof values retain the
+// previous direct traversal and value-only transport.
+fn entry_leftmost<K,V>(nodes:&[Node<K,V>],mut at:usize)->usize{
+    while let Some(left)=nodes[at].left {
+        #[cfg(test)]
+        record_entry_edge();
+        at=index(left);
+    }
+    at
+}
+#[cfg(test)]
+fn record_entry_edge(){ENTRY_EDGES.with(|v|if let Some(n)=v.get(){v.set(Some(n+1));});}
+#[cfg(test)]
+fn observe_entry_edges<T>(run:impl FnOnce()->T)->(T,usize){
+    struct Reset;
+    impl Drop for Reset{fn drop(&mut self){ENTRY_EDGES.with(|v|v.set(None));}}
+    ENTRY_EDGES.with(|v|assert!(v.replace(Some(0)).is_none()));
+    let _reset=Reset;
+    let result=run();
+    (result,ENTRY_EDGES.with(|v|v.get().unwrap()))
+}
 /// Parent-linked inorder successor; each edge is traversed at most twice.
+pub(crate) struct ArenaEntries<'a,K,V>{nodes:&'a [Node<K,V>],next:Link,remaining:usize}
+impl<'a,K,V> Iterator for ArenaEntries<'a,K,V>{
+    type Item=(&'a K,&'a V);
+    fn next(&mut self)->Option<Self::Item>{
+        let at=index(self.next?);
+        let n=&self.nodes[at];
+        self.next=if let Some(right)=n.right {
+            #[cfg(test)]
+            record_entry_edge();
+            link(entry_leftmost(self.nodes,index(right)))
+        }else{
+            let mut child=at;
+            let mut parent=n.parent;
+            while let Some(p)=parent {
+                #[cfg(test)]
+                record_entry_edge();
+                let i=index(p);
+                if self.nodes[i].left==link(child){break;}
+                child=i;
+                parent=self.nodes[i].parent;
+            }
+            parent
+        };
+        self.remaining-=1;
+        Some((&n.key,&n.value))
+    }
+    fn size_hint(&self)->(usize,Option<usize>){(self.remaining,Some(self.remaining))}
+}
+#[cfg(test)]
+impl<'a,K,V> ArenaEntries<'a,K,V>{
+    pub(crate) fn observed_next_for_test(&mut self)->(Option<(&'a K,&'a V)>,usize){observe_entry_edges(||self.next())}
+}
+impl<K,V> ExactSizeIterator for ArenaEntries<'_,K,V>{}
+impl<K,V> std::iter::FusedIterator for ArenaEntries<'_,K,V>{}
 pub(crate) struct ArenaValues<'a,K,V>{nodes:&'a [Node<K,V>],next:Link,remaining:usize}
 impl<'a,K,V> Iterator for ArenaValues<'a,K,V>{
     type Item=&'a V;
@@ -301,6 +430,12 @@ impl<'a,K,V> Iterator for ArenaValues<'a,K,V>{
 }
 impl<K,V> ExactSizeIterator for ArenaValues<'_,K,V>{}
 impl<K,V> std::iter::FusedIterator for ArenaValues<'_,K,V>{}
+
+#[cfg(test)]
+impl<K:Ord,V> std::ops::Index<&K> for FallibleArenaMap<K,V>{
+    type Output=V;
+    fn index(&self,key:&K)->&V{self.get(key).expect("fixture arena key")}
+}
 
 #[cfg(test)]
 mod tests {

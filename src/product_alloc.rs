@@ -13,7 +13,7 @@ pub use shared::Shared;
 mod avl_arena;
 pub(crate) use avl_arena::FallibleArenaMap;
 #[cfg(test)]
-pub(crate) use avl_arena::{with_arena_growths_for_test,bind_arena_cursor_for_test,observe_moved_arena_cursor_for_test,observe_restored_arena_cursor_for_test};
+pub(crate) use avl_arena::{with_arena_growths_for_test,bind_arena_cursor_for_test,observe_moved_arena_cursor_for_test,observe_restored_arena_cursor_for_test,restored_arena_moves_for_test};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AllocationSite { Vector, Bytes, String, Formatting, OrderedMap, OrderedSet, Box }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -94,6 +94,37 @@ fn proof_registry_arena_preserves_paid_layouts(){
 }
 
 #[test]
+fn recipe_registry_arena_preserves_paid_layouts(){
+    type Prior=BTreeMap<Digest,OwnedExecutionRecipe>;
+    type Loan=super::common_fact_admission::RecipeAllocationLoan<'static>;
+    let arena=ArenaRecipeMap::new();
+    let prior=Prior::new();
+    assert_eq!(size_of::<ArenaRecipeMap>(),size_of::<Prior>());
+    assert_eq!(std::mem::align_of::<ArenaRecipeMap>(),std::mem::align_of::<Prior>());
+    assert!(std::mem::size_of_val(&arena.iter())<=std::mem::size_of_val(&prior.iter()));
+    fn transports<I:Iterator>(_:&I)->(usize,usize,usize){
+        (size_of::<I>(),size_of::<Option<I::Item>>(),size_of::<Result<Option<I::Item>>>())
+    }
+    let new_slots=transports(&arena.iter());
+    let old_slots=transports(&prior.iter());
+    assert!(new_slots.0<=old_slots.0 && new_slots.1<=old_slots.1 && new_slots.2<=old_slots.2);
+    eprintln!("P5_RECIPE_ARENA_ITER_TRANSPORT new={new_slots:?} prior={old_slots:?}");
+
+    assert!(std::mem::size_of_val(&arena.values())<=std::mem::size_of_val(&prior.values()));
+    assert_eq!(size_of::<Loan>(),2*size_of::<&mut ProofMeter>());
+    assert_eq!(size_of::<ReconstructedOwned>(),144);
+    assert_eq!(size_of::<Result<ReconstructedOwned>>(),152);
+    let capture=crate::product_runtime::capture_meter_layout_for_test::<ProofMeter>();
+    assert_eq!((capture.3,capture.4),(297,432));
+    assert_eq!(HISTORICAL_TRANSITION_LOOKUP_NATIVE_PAYMENT,6012);
+    eprintln!("P5_RECIPE_ARENA_LAYOUT owner={} node={} entries={} old_entries={} values={} old_values={} result={} loan={} meter={} capture={capture:?}",
+        size_of::<ArenaRecipeMap>(),ArenaRecipeMap::node_bytes_for_test(),std::mem::size_of_val(&arena.iter()),std::mem::size_of_val(&prior.iter()),
+        std::mem::size_of_val(&arena.values()),std::mem::size_of_val(&prior.values()),
+        size_of::<std::result::Result<Option<OwnedExecutionRecipe>,crate::product_alloc::AllocationFailure>>(),
+        size_of::<Loan>(),size_of::<ProofMeter>());
+}
+
+#[test]
 fn actual_reconstruction_layouts_cover_complete_headers() {
     // These independent 64-bit pins are also used by the route oracles below.
     // In particular, all four Result<Self::Output> transports include the
@@ -652,6 +683,7 @@ fn adopt_component(
             &mut None,
             &mut crate::product_alloc::AllocationContext::new(),
             &mut crate::product_alloc::AllocationContext::new(),
+            &mut crate::product_alloc::AllocationContext::new(),
             None,
         )
         .unwrap();
@@ -1139,7 +1171,7 @@ fn original_errors_and_current_frame_remain_visible() {
     // A caller-built Initial-looking registry is still the direct General API.
     let mut forged = ReconstructedOwned {
         snapshot: registry.snapshot.clone(),
-        recipes: registry.recipes.clone(),
+        recipes: registry.recipes.try_clone_with(&mut crate::product_alloc::AllocationContext::new(),Digest::try_copy_with,OwnedExecutionRecipe::clone).unwrap(),
         epochs: registry
             .epochs
             .iter()
@@ -1152,10 +1184,11 @@ fn original_errors_and_current_frame_remain_visible() {
         manifests: registry.manifests.clone(),
         initializations: registry.initializations.clone(),
     };
-    forged.recipes.insert(
+    forged.recipes.try_insert(
         current.active_revision.clone(),
         OwnedExecutionRecipe::Initial(original.clone()),
-    );
+        &mut crate::product_alloc::AllocationContext::new(),
+    ).unwrap();
     let mut ordinary_meter = meter();
     let ordinary = transition_from_registry(
         &current,
@@ -1469,5 +1502,79 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
         std::mem::swap(&mut next_meter.history_allocations, &mut proof_meter.history_allocations);
         std::mem::swap(&mut next_meter.owner_allocations, &mut proof_meter.owner_allocations);
         proof_meter = next_meter;
+    }
+
+    // Existing refusal sequence above is unchanged. Independently reconstruct
+    // both actual arena owners and exercise each selected cursor through
+    // preflight, each real refusal, and a successful runtime replay.
+    for recipe_selected in [false,true]{
+        for mode in 0..4{
+            let mut proof=AllocationContext::new();
+            let mut recipe=AllocationContext::new();
+            assert!(super::super::verify_snapshot_with_registry_allocations(&snapshot,
+                &mut AllocationContext::new(),&mut AllocationContext::new(),&mut AllocationContext::new(),
+                &mut proof,&mut recipe).unwrap().is_some());
+            let expected_proof=proof.growth_requests();
+            let expected_recipe=recipe.growth_requests();
+            assert!(expected_proof>0 && expected_recipe>0);
+            let (selected,other)=if recipe_selected{(&mut recipe,&mut proof)}else{(&mut proof,&mut recipe)};
+            let ((),trace)=crate::product_alloc::with_arena_growths_for_test(selected,|selected|{
+                let (proof,recipe)=if recipe_selected{(other,selected)}else{(selected,other)};
+                let original_proof=(proof.growth_requests(),proof.first_failure());
+                let original_recipe=(recipe.growth_requests(),recipe.first_failure());
+                let proof_identity=proof as *const _;
+                let recipe_identity=recipe as *const _;
+                let mut raw=meter();
+                {
+                    let mut loan=raw.loan_registry_allocations(proof);
+                    let mut live=loan.loan_recipe_allocations(recipe);
+                    let _proof_observed=crate::product_alloc::bind_arena_cursor_for_test(proof_identity,&live.registry_allocations);
+                    let _recipe_observed=crate::product_alloc::bind_arena_cursor_for_test(recipe_identity,&live.recipe_allocations);
+                    live.with_authenticated_reconstruction(|live|{
+                        assert!(context.begin_lifecycle_replay(target,&scenario,&wrong_graph,live).is_err());
+                        assert_eq!(crate::product_alloc::restored_arena_moves_for_test(),0);
+                        let admission=context.begin_lifecycle_replay(target,&scenario,&snapshot.decisions,live).unwrap();
+                        assert_eq!(live.registry_allocations.growth_requests(),0);
+                        assert_eq!(live.recipe_allocations.growth_requests(),0);
+                        let secondary=cancel();
+                        let primary;
+                        {
+                            let mut actual=admission.meter.lock().unwrap();
+                            assert_eq!((actual.registry_allocations.growth_requests(),actual.registry_allocations.first_failure()),original_proof);
+                            assert_eq!((actual.recipe_allocations.growth_requests(),actual.recipe_allocations.first_failure()),original_recipe);
+                            primary=actual.cancelled();
+                            actual.watch_cancellation(&secondary);
+                            match mode{
+                                0=>{let left=actual.remaining_units_for_test();actual.charge(left-1).unwrap();},
+                                1=>primary.store(true,Ordering::Relaxed),
+                                2=>secondary.store(true,Ordering::Relaxed),
+                                _=>{}
+                            }
+                        }
+                        let runtime=LocalRuntime::with_cancellation(primary.clone());
+                        let result=super::super::owned_lifecycle::replay_with_lifecycle_admission(admission,&runtime,target,&scenario,&snapshot.decisions,live);
+                        if mode==3{
+                            let evidence=result.unwrap();
+                            evidence.validate().unwrap();
+                            assert!(!evidence.trace.is_empty());
+                            assert!(evidence.errors.is_empty());
+                        }else{
+                            let expected=if mode==0{"Common factual admission: budget: cumulative proof/initialization budget exhausted"}
+                                else{"Common factual admission: budget: cancelled or cumulative elapsed budget exhausted"};
+                            assert!(matches!(result,Err(StoreError::Invalid(message)) if message==expected));
+                        }
+                        assert_eq!(crate::product_alloc::restored_arena_moves_for_test(),1);
+                        assert_eq!((live.registry_allocations.growth_requests(),live.registry_allocations.first_failure()),original_proof);
+                        assert_eq!((live.recipe_allocations.growth_requests(),live.recipe_allocations.first_failure()),original_recipe);
+                        primary.store(false,Ordering::Relaxed);secondary.store(false,Ordering::Relaxed);
+                        Ok(())
+                    }).unwrap();
+                }
+                assert_eq!((proof.growth_requests(),proof.first_failure()),original_proof);
+                assert_eq!((recipe.growth_requests(),recipe.first_failure()),original_recipe);
+                eprintln!("P5_RECIPE_ARENA_REPLAY recipe_selected={recipe_selected} mode={mode} proof_growths={expected_proof} recipe_growths={expected_recipe} restored=true");
+            });
+            assert!(trace.is_empty());
+        }
     }
 }

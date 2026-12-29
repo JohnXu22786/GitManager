@@ -37,11 +37,15 @@ pub(super) fn replay_with_lifecycle_admission(
             *meter = poisoned.into_inner();
             #[cfg(test)]
             crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.registry_allocations);
+            #[cfg(test)]
+            crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.recipe_allocations);
             return Err(refuse("lifecycle", "replay meter poisoned"));
         }
     }
     #[cfg(test)]
     crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.registry_allocations);
+    #[cfg(test)]
+    crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.recipe_allocations);
     replayed
 }
 #[derive(Clone)]

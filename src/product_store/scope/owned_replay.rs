@@ -1492,12 +1492,13 @@ impl OwnedExecutionContext {
         snapshot.validate()?;
         prepared.check_basis(snapshot)?;
         let mut registry_allocations = crate::product_alloc::AllocationContext::new();
+        let mut recipe_allocations = crate::product_alloc::AllocationContext::new();
         let mut registry = match &snapshot.scope {
             ScopeEnvelope::ScalarV1(s) if *s == ScopeState::default() => {
                 owned_persist::ReconstructedOwned {
                     snapshot: canonical_digest(IdentityDomain::Data, snapshot)?,
                     proofs: owned_persist::ArenaProofMap::new(),
-                    recipes: BTreeMap::new(),
+                    recipes: owned_persist::ArenaRecipeMap::new(),
                     epochs: vec![],
                     manifests: BTreeMap::new(),
                     initializations: BTreeMap::new(),
@@ -1506,7 +1507,9 @@ impl OwnedExecutionContext {
             ScopeEnvelope::OwnedV2(_) => {
                 let mut meter = ProofMeter::new(prepared.budget, prepared.cancelled.clone())?;
                 std::mem::swap(&mut meter.registry_allocations, &mut registry_allocations);
+                std::mem::swap(&mut meter.recipe_allocations, &mut recipe_allocations);
                 let result = owned_persist::reconstruct(snapshot, &mut meter);
+                std::mem::swap(&mut meter.recipe_allocations, &mut recipe_allocations);
                 std::mem::swap(&mut meter.registry_allocations, &mut registry_allocations);
                 result?
             }
@@ -1516,10 +1519,10 @@ impl OwnedExecutionContext {
         registry
             .proofs
             .try_insert(id.try_copy_with(&mut registry_allocations)?, prepared.execution.clone(), &mut registry_allocations)?;
-        registry.recipes.insert(
-            id.clone(),
-            OwnedExecutionRecipe::Initial(prepared.execution.clone()),
-        );
+        registry.recipes.try_insert_copy_key(
+            &id, &mut recipe_allocations, Digest::try_copy_with,
+            || OwnedExecutionRecipe::Initial(prepared.execution.clone()),
+        )?;
         registry
             .manifests
             .insert(id.clone(), prepared.manifest.clone());
@@ -1567,10 +1570,10 @@ impl OwnedExecutionContext {
         let id = revision(&execution.target)?;
         if registry
             .recipes
-            .insert(
-                id.clone(),
-                OwnedExecutionRecipe::Transition(execution.clone()),
-            )
+            .try_insert_copy_key(
+                &id,&mut meter.recipe_allocations,Digest::try_copy_with,
+                || OwnedExecutionRecipe::Transition(execution.clone()),
+            )?
             .is_some()
         {
             return Err(err("prepared transition aliases a retained producer"));

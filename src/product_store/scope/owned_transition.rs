@@ -731,6 +731,7 @@ impl ProductStore {
         validated_candidate: &mut Option<ValidatedOwnedSnapshot>,
         writer_allocations: &mut crate::product_alloc::AllocationContext,
         registry_allocations: &mut crate::product_alloc::AllocationContext,
+        recipe_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<FaultPoint>,
     ) -> Result<ProjectSnapshot>
     where
@@ -777,9 +778,14 @@ impl ProductStore {
         let mut raw_meter = ProofMeter::new(prepared.budget, prepared.cancelled.clone())?;
         #[cfg(test)]
         let external_registry_cursor=registry_allocations as *const _;
-        let mut meter=raw_meter.loan_registry_allocations(registry_allocations);
+        #[cfg(test)]
+        let external_recipe_cursor=recipe_allocations as *const _;
+        let mut registry_loan=raw_meter.loan_registry_allocations(registry_allocations);
+        let mut meter=registry_loan.loan_recipe_allocations(recipe_allocations);
         #[cfg(test)]
         let _arena_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_registry_cursor,&meter.registry_allocations);
+        #[cfg(test)]
+        let _recipe_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_recipe_cursor,&meter.recipe_allocations);
         if let Some(token) = &secondary {
             meter.watch_cancellation(token);
         }
@@ -940,7 +946,7 @@ impl ProductStore {
                 locked_current.as_ref(),
             );
             #[cfg(test)]
-            if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="combined_transition_reuse_genuine_route"){
+            if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="owned_registry_recipe_arena_real_transition_refusals" || name=="combined_transition_reuse_genuine_route"){
                 eprintln!("P5_REGISTRY_REAL_CALLBACK_LAYOUT candidate={} bundle={} capsule={} option={} check={} transport={} selector={}",
                     candidate_callback_bytes,size_of_val(&verify_bundle),size_of::<LockedArchivePolicy<'_>>(),
                     size_of::<Option<LockedArchivePolicy<'_>>>(),size_of::<OwnedPolicyCheck<'_>>(),
@@ -1001,7 +1007,7 @@ impl ProductStore {
                 meter.charge(0)
             };
         #[cfg(test)]
-        if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="combined_transition_reuse_genuine_route"){
+        if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="owned_registry_recipe_arena_real_transition_refusals" || name=="combined_transition_reuse_genuine_route"){
             eprintln!("P5_REGISTRY_REAL_CHECKPOINT_LAYOUT bytes={} raw_meter_ref={}",size_of_val(&checkpoint),size_of::<&mut ProofMeter>());
         }
         let result = self.save_after_applied_transition_with_checkpoint(
