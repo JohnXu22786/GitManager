@@ -513,6 +513,8 @@ pub(crate) use rehearsal::pair_recording_evidence;
 pub(super) use rehearsal::{rehearsals_request, retain_rehearsals};
 pub use replay::ScopedExecutionContext;
 pub(crate) use replay::{ProvenanceColumns, RetainedScene};
+#[cfg(test)]
+pub(crate) use replay::{with_retained_scene_mints_for_test, RetainedSceneMintKind, RetainedSceneMintObservation};
 mod verify;
 use super::*;
 use crate::product_runtime::{DRIVER_VERSION, RUNTIME_VERSION};

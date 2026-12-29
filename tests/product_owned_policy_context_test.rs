@@ -622,11 +622,24 @@ fn assert_single_retained_snapshot_borrow(
     assert!(observations.iter().all(|o| o.locked && o.scene_index == 0 && o.shape == expected));
 }
 
+fn assert_retained_scene_mints(observations: &[RetainedSceneMintObservation], kind: RetainedSceneMintKind, expected: usize) {
+    assert_eq!(observations.len(), expected);
+    for observation in observations {
+        assert_eq!(observation.kind, kind);
+        assert!(observation.same_decision && observation.same_program && observation.same_scenario);
+        assert!(observation.snapshot_matches);
+        assert!(observation.shape.1 > 0 && observation.shape.4 > 0 && observation.shape.7 > 0);
+        eprintln!("P5_RETAINED_SCENE_MINT kind={:?} shape={:?} current_shape={:?} decision_program_scenario_borrowed=true snapshot_digest_equal=true",
+            observation.kind, observation.shape, observation.current_shape);
+    }
+}
+
 #[test]
 fn combined_transition_reuse_genuine_route() {
-    let (fixture, observations) = with_retained_snapshot_borrows_for_test(||
-        ordinary_prefix_history_fixture(OrdinaryPrefixHistory::ThreeZero));
+    let ((fixture, observations), mints) = with_retained_scene_mints_for_test(|| with_retained_snapshot_borrows_for_test(||
+        ordinary_prefix_history_fixture(OrdinaryPrefixHistory::ThreeZero)));
     let (calls, completed_locked) = assert_retained_snapshot_borrow_trace(&observations);
+    assert_retained_scene_mints(&mints, RetainedSceneMintKind::Parts, calls);
     assert!(calls > 1 && completed_locked > 1, "real multi-scene locked replays must borrow their contexts");
     fixture.current.assert_combined_transition_reuse_for_test(false);
     assert_eq!(fixture.store.load().unwrap(), fixture.current);
@@ -861,12 +874,59 @@ fn retained_target_proof_preserves_real_history_errors_and_remaining_steps() {
         .find(|d| d.status == DecisionStatus::Active).unwrap();
     let archive = product_decisions::IntentArchive::new(store.clone());
     let scenes = archive.accepted_scenes(decision).unwrap();
-    let token = product_store::scope::RetainedScene::from_verified_archive_parts(
-        &snapshot, decision, &scenes[0], &decision.witness,
-    ).unwrap();
+    let (token, parts_mints) = with_retained_scene_mints_for_test(||
+        product_store::scope::RetainedScene::from_verified_archive_parts(
+            &snapshot, decision, &scenes[0], &decision.witness,
+        ).unwrap());
+    assert_retained_scene_mints(&parts_mints, RetainedSceneMintKind::Parts, 1);
     product_store::scope::assert_checked_retained_target_parity_for_test(&snapshot, &token).unwrap();
+
+    let root = dir.path().join("store");
+    let raw_pointer: serde_json::Value = serde_json::from_slice(&pointer).unwrap();
+    let object = root.join(format!("object-{}.json", raw_pointer["object"].as_str().unwrap()));
+    let raw_object = std::fs::read(&object).unwrap();
+    let witness = root.join(format!("extension-{}.json", decision.witness.as_str()));
+    let raw_witness = std::fs::read(&witness).unwrap();
+    let cold = ProductStore::open(&root).unwrap();
+    let cold_snapshot = cold.load().unwrap();
+    assert_eq!(cold_snapshot, snapshot);
+    let cold_decision = cold_snapshot.decisions.decisions.iter().find(|d| d.id == decision.id).unwrap();
+    assert_eq!(cold_decision, decision);
+    let cold_archive = product_decisions::IntentArchive::new(cold.clone());
+    let cold_scenes = cold_archive.accepted_scenes(cold_decision).unwrap();
+    assert_eq!(cold_scenes, scenes);
+    let (fallback, fallback_mints) = with_retained_scene_mints_for_test(||
+        cold_archive.retained_scene(&cold_snapshot, cold_decision, &cold_scenes[0]).unwrap());
+    assert_retained_scene_mints(&fallback_mints, RetainedSceneMintKind::Fallback, 1);
+    assert_eq!(parts_mints[0].shape, fallback_mints[0].shape);
+    assert_eq!(parts_mints[0].current_shape, fallback_mints[0].current_shape);
+    let context = ScopedExecutionContext::committed(&snapshot).unwrap();
+    let cold_context = ScopedExecutionContext::committed(&cold_snapshot).unwrap();
+    let target = snapshot.program().unwrap();
+    let graph = &snapshot.decisions;
+    let left_cancel = cancel();
+    let right_cancel = cancel();
+    let (left, left_admission) = context.project_retained_scene(&token, target, graph, left_cancel.clone()).unwrap();
+    let (right, right_admission) = cold_context.project_retained_scene(&fallback, target, graph, right_cancel.clone()).unwrap();
+    assert_eq!(left, right);
+    let (left_run, _) = product_decisions::execute_admitted(
+        &product_runtime::LocalRuntime::with_cancellation(left_cancel), target, &left, graph,
+        RuntimeLimits::default(), "retained-borrow-parity", Some(left_admission.as_ref()),
+    ).unwrap();
+    let (right_run, _) = product_decisions::execute_admitted(
+        &product_runtime::LocalRuntime::with_cancellation(right_cancel), target, &right, graph,
+        RuntimeLimits::default(), "retained-borrow-parity", Some(right_admission.as_ref()),
+    ).unwrap();
+    assert_eq!(left_run, right_run);
+    assert_eq!(left_run.origin, ExecutionOrigin::ProductionRuntime);
+    assert_eq!(left_run.state, EvidenceState::Observed);
+    assert!(!left_run.trace.is_empty() && !left_run.observations.is_empty());
+    assert!(left_run.errors.is_empty() && left_run.uncovered.is_empty());
     assert_eq!(std::fs::read(current_path).unwrap(), pointer);
+    assert_eq!(std::fs::read(object).unwrap(), raw_object);
+    assert_eq!(std::fs::read(witness).unwrap(), raw_witness);
     assert_eq!(store.load().unwrap(), snapshot);
+    assert_eq!(ProductStore::open(&root).unwrap().load().unwrap(), snapshot);
 }
 
 #[test]
@@ -888,8 +948,9 @@ fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
     let accepted = std::fs::read(&witness).unwrap();
     let runner = engine(&store);
     use RetainedSnapshotBorrowStage::{Entry, BeforeCurrent as BorrowBefore, AfterCurrent as BorrowAfter};
-    let (baseline, observations) = with_retained_snapshot_borrows_for_test(||
-        runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap());
+    let ((baseline, observations), mints) = with_retained_scene_mints_for_test(|| with_retained_snapshot_borrows_for_test(||
+        runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap()));
+    assert_retained_scene_mints(&mints, RetainedSceneMintKind::Parts, 1);
     assert_single_retained_snapshot_borrow(&observations, &current, &[Entry, BorrowBefore, BorrowAfter]);
     assert_eq!(baseline.state, EvidenceState::Observed);
     assert_eq!(baseline.origin, ExecutionOrigin::ProductionRuntime);
@@ -917,7 +978,7 @@ fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
             &accepted
         } else { &committed };
         let restore = actual_file.clone();
-        let (error, observations) = with_retained_snapshot_borrows_for_test(|| with_locked_retained_boundary_hook_for_test(
+        let ((error, observations), mints) = with_retained_scene_mints_for_test(|| with_retained_snapshot_borrows_for_test(|| with_locked_retained_boundary_hook_for_test(
             move |point| {
                 let mut phases = hit.borrow_mut();
                 assert!(!phases.contains(&point), "one authentic replay reaches each phase at most once");
@@ -927,8 +988,12 @@ fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
                 }
             },
             || runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap_err(),
-        ));
+        )));
         use LockedRetainedBoundaryForTest::*;
+        // Witness refusal prevents minting. Current-boundary refusals occur
+        // after the valid mint; a mint is not a successful scene replay.
+        assert_retained_scene_mints(&mints, RetainedSceneMintKind::Parts,
+            usize::from(boundary != WitnessRead));
         let borrow_stages: &[RetainedSnapshotBorrowStage] = match boundary {
             WitnessRead => &[Entry],
             BeforeCurrent => &[Entry, BorrowBefore],
@@ -957,8 +1022,9 @@ fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
             LockedRetainedBoundaryForTest::ObservedReplay => unreachable!(),
         }
         unchanged();
-        let (retry, observations) = with_retained_snapshot_borrows_for_test(||
-            runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap());
+        let ((retry, observations), mints) = with_retained_scene_mints_for_test(|| with_retained_snapshot_borrows_for_test(||
+            runner.run_one_locked_retained_scene_for_test(&store, &current, decision).unwrap()));
+        assert_retained_scene_mints(&mints, RetainedSceneMintKind::Parts, 1);
         assert_single_retained_snapshot_borrow(&observations, &current, &[Entry, BorrowBefore, BorrowAfter]);
         assert_eq!(retry, baseline, "restoring the real archive/pointer exactly reproduces observed replay evidence");
         unchanged();

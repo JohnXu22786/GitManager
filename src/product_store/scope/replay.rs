@@ -24,17 +24,17 @@ impl ProvenanceColumns {
 /// Nonserializable retained-scene capability. The checked archive is its only
 /// production mint; the constructor also binds the entire witness package and
 /// exact source/input fields, so arbitrary scenarios cannot supply this token.
-pub(crate) struct RetainedScene {
+pub(crate) struct RetainedScene<'scene> {
     snapshot: Digest,
-    decision: ScopedDecision,
-    program: CapturedProgram,
-    scenario: ScenarioSpec,
+    decision: &'scene ScopedDecision,
+    program: &'scene CapturedProgram,
+    scenario: &'scene ScenarioSpec,
 }
-impl RetainedScene {
+impl<'scene> RetainedScene<'scene> {
     pub(crate) fn from_verified_archive_parts(
         current: &ProjectSnapshot,
-        decision: &ScopedDecision,
-        scene: &crate::product_decisions::AcceptedScene,
+        decision: &'scene ScopedDecision,
+        scene: &'scene crate::product_decisions::AcceptedScene,
         witness: &Digest,
     ) -> Result<Self> {
         if !current.decisions.decisions.contains(decision)
@@ -45,19 +45,22 @@ impl RetainedScene {
                 "retained scene differs from its exact witness/source/frame",
             ));
         }
-        Ok(Self {
+        let token = Self {
             snapshot: canonical_digest(IdentityDomain::Data, current)?,
-            decision: decision.clone(),
-            program: scene.program().clone(),
-            scenario: scene.scenario().clone(),
-        })
+            decision,
+            program: scene.program(),
+            scenario: scene.scenario(),
+        };
+        #[cfg(test)]
+        observe_retained_scene_mint(RetainedSceneMintKind::Parts, &token, current, decision, scene.program(), scene.scenario());
+        Ok(token)
     }
 
     pub(crate) fn from_verified_archive(
         current: &ProjectSnapshot,
-        decision: &ScopedDecision,
-        program: &CapturedProgram,
-        scenario: &ScenarioSpec,
+        decision: &'scene ScopedDecision,
+        program: &'scene CapturedProgram,
+        scenario: &'scene ScenarioSpec,
         scene: &serde_json::Value,
         package: &serde_json::Value,
     ) -> Result<Self> {
@@ -78,25 +81,88 @@ impl RetainedScene {
                 "retained scene differs from its exact witness/source/frame",
             ));
         }
-        Ok(Self {
+        let token = Self {
             snapshot: canonical_digest(IdentityDomain::Data, current)?,
-            decision: decision.clone(),
-            program: program.clone(),
-            scenario: scenario.clone(),
-        })
+            decision,
+            program,
+            scenario,
+        };
+        #[cfg(test)]
+        observe_retained_scene_mint(RetainedSceneMintKind::Fallback, &token, current, decision, program, scenario);
+        Ok(token)
     }
     pub(super) fn snapshot(&self) -> &Digest {
         &self.snapshot
     }
     pub(super) fn decision(&self) -> &ScopedDecision {
-        &self.decision
+        self.decision
     }
     pub(super) fn program(&self) -> &CapturedProgram {
-        &self.program
+        self.program
     }
     pub(super) fn scenario(&self) -> &ScenarioSpec {
-        &self.scenario
+        self.scenario
     }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetainedSceneMintKind { Parts, Fallback }
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RetainedSceneMintObservation {
+    pub kind: RetainedSceneMintKind,
+    pub same_decision: bool,
+    pub same_program: bool,
+    pub same_scenario: bool,
+    pub snapshot_matches: bool,
+    // Decisions' obligations/scenarios, program actions/views/source bytes,
+    // and original scenario records/events/inputs.
+    pub shape: (usize,usize,usize,usize,usize,usize,usize,usize),
+    pub current_shape: (usize,usize,usize,Option<usize>,usize),
+}
+#[cfg(test)]
+thread_local! {
+    static RETAINED_SCENE_MINTS: std::cell::RefCell<Option<Vec<RetainedSceneMintObservation>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn with_retained_scene_mints_for_test<T>(run: impl FnOnce()->T)->(T,Vec<RetainedSceneMintObservation>) {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) { RETAINED_SCENE_MINTS.with(|v| {v.borrow_mut().take();}); }
+    }
+    RETAINED_SCENE_MINTS.with(|v| {
+        assert!(v.borrow().is_none());
+        v.replace(Some(Vec::new()));
+    });
+    let _clear=Clear;
+    let result=run();
+    let observations=RETAINED_SCENE_MINTS.with(|v|v.borrow_mut().take().unwrap());
+    (result,observations)
+}
+#[cfg(test)]
+fn observe_retained_scene_mint(
+    kind:RetainedSceneMintKind, token:&RetainedScene<'_>, current:&ProjectSnapshot,
+    decision:&ScopedDecision, program:&CapturedProgram, scenario:&ScenarioSpec,
+) {
+    RETAINED_SCENE_MINTS.with(|v| {
+        if let Some(observations)=v.borrow_mut().as_mut() {
+            // Only opted-in tests recheck the already minted canonical digest.
+            // No new production hash or pointer-based authority.
+            let snapshot_matches=canonical_digest(IdentityDomain::Data,current).is_ok_and(|digest| &digest==token.snapshot());
+            let layers=match &current.scope {ScopeEnvelope::OwnedV2(state)=>Some(state.layers.len()),_=>None};
+            observations.push(RetainedSceneMintObservation {
+                kind, same_decision:std::ptr::eq(token.decision(),decision),
+                same_program:std::ptr::eq(token.program(),program),
+                same_scenario:std::ptr::eq(token.scenario(),scenario), snapshot_matches,
+                shape:(decision.obligations.len(),decision.scenarios.len(),program.program.actions.len(),
+                    program.program.views.len(),program.source_bytes.len(),scenario.seed.records.len(),
+                    scenario.seed.events.len(),scenario.inputs.len()),
+                current_shape:(current.programs.len(),current.adoptions.len(),current.data.events.len(),layers,current.decisions.decisions.len()),
+            });
+        }
+    });
 }
 
 #[derive(Clone)]
@@ -417,7 +483,7 @@ impl ScopedExecutionContext {
     }
     pub(crate) fn project_retained_scene(
         &self,
-        token: &RetainedScene,
+        token: &RetainedScene<'_>,
         target: &CapturedProgram,
         graph: &DecisionGraph,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,

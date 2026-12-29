@@ -2136,7 +2136,7 @@ impl OwnedExecutionContext {
     }
     pub(super) fn project_retained_scene(
         &self,
-        token: &super::replay::RetainedScene,
+        token: &super::replay::RetainedScene<'_>,
         target: &CapturedProgram,
         graph: &DecisionGraph,
         cancelled: Arc<AtomicBool>,
@@ -2149,7 +2149,7 @@ impl OwnedExecutionContext {
     }
     fn retained_run(
         &self,
-        token: &super::replay::RetainedScene,
+        token: &super::replay::RetainedScene<'_>,
         target: &CapturedProgram,
         graph: &DecisionGraph,
         cancelled: Arc<AtomicBool>,
@@ -2430,7 +2430,7 @@ impl crate::product_runtime::ReplayAdmission for OwnedRunAdmission {
 
 #[cfg(test)]
 pub(crate) fn assert_checked_retained_target_parity_for_test(
-    snapshot: &ProjectSnapshot, token: &super::replay::RetainedScene,
+    snapshot: &ProjectSnapshot, token: &super::replay::RetainedScene<'_>,
 ) -> Result<()> {
     use crate::product_runtime::ReplayAdmission;
     use std::sync::atomic::Ordering;

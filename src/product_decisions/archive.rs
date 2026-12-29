@@ -73,14 +73,14 @@ impl IntentArchive {
         })
     }
 
-    pub(crate) fn retained_scene_from_archive(
+    pub(crate) fn retained_scene_from_archive<'scene>(
         &self,
         current: &ProjectSnapshot,
-        decision: &ScopedDecision,
-        scene: &AcceptedScene,
+        decision: &'scene ScopedDecision,
+        scene: &'scene AcceptedScene,
         scene_index: usize,
         archive: &RetainedArchive<'_>,
-    ) -> Result<RetainedScene> {
+    ) -> Result<RetainedScene<'scene>> {
         if archive.witness != decision.witness
             || archive.decision != *decision
             || !archive.scenes.get(scene_index).is_some_and(|stored| std::ptr::eq(stored, scene))
@@ -105,12 +105,12 @@ impl IntentArchive {
         )?)
     }
 
-    pub(crate) fn retained_scene(
+    pub(crate) fn retained_scene<'scene>(
         &self,
         current: &ProjectSnapshot,
-        decision: &ScopedDecision,
-        scene: &AcceptedScene,
-    ) -> Result<RetainedScene> {
+        decision: &'scene ScopedDecision,
+        scene: &'scene AcceptedScene,
+    ) -> Result<RetainedScene<'scene>> {
         if self.snapshot()? != *current {
             return Err(invalid("retained scene snapshot changed"));
         }
