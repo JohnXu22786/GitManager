@@ -203,6 +203,45 @@ impl OwnedInitializationV2 {
     pub fn identity(&self) -> Result<Digest> {
         identity("owned-scope-initialization/2", self)
     }
+
+    // Copy the closed owners directly into the persisted initialization.
+    // MetadataAddition.values retains its original map and value ownership.
+    pub(super) fn clone_for_owned_writer(&self, cx: &mut crate::product_alloc::AllocationContext) -> Result<Self> {
+        Ok(Self {
+            version: self.version,
+            operation: writer_copy_string(&self.operation, cx)?,
+            layer: self.layer.try_copy_with(cx)?,
+            before_data: self.before_data.try_copy_with(cx)?,
+            after_data: self.after_data.try_copy_with(cx)?,
+            before_schema: self.before_schema.try_copy_with(cx)?,
+            after_schema: self.after_schema.try_copy_with(cx)?,
+            additions: writer_copy_vec(&self.additions, cx, |addition, cx| Ok(MetadataAddition {
+                record: writer_copy_record_ref(&addition.record, cx)?,
+                values: addition.values.clone(),
+            }))?,
+            auxiliary: writer_copy_vec(&self.auxiliary, cx, |entity, cx| Ok(EntityDefinition {
+                id: writer_copy_string(&entity.id, cx)?,
+                label: writer_copy_string(&entity.label, cx)?,
+                fields: writer_copy_vec(&entity.fields, cx, |field, cx| Ok(FieldDefinition {
+                    id: writer_copy_string(&field.id, cx)?,
+                    label: writer_copy_string(&field.label, cx)?,
+                    value_type: crate::product_contract::try_clone_type_with(&field.value_type, cx)?,
+                }))?,
+                unique: writer_copy_vec(&entity.unique, cx, |tuple, cx| {
+                    writer_copy_vec(tuple, cx, |id, cx| writer_copy_string(id, cx))
+                })?,
+                constraints: writer_copy_vec(&entity.constraints, cx, writer_copy_expr)?,
+            }))?,
+            business_projection: self.business_projection.try_copy_with(cx)?,
+            original_events: self.original_events.try_copy_with(cx)?,
+            original_records: self.original_records,
+            original_event_count: self.original_event_count,
+            capture_day: self.capture_day,
+            capture_program: self.capture_program.try_copy_with(cx)?,
+            prior_snapshot: self.prior_snapshot.try_copy_with(cx)?,
+            adoption_revision: self.adoption_revision,
+        })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -634,7 +673,7 @@ impl OwnedScopeStateV2 {
             version: self.version,
             layers: self.layers.clone(),
             compositions: self.compositions.clone(),
-            initializations: self.initializations.clone(),
+            initializations: writer_copy_vec(&self.initializations, cx, OwnedInitializationV2::clone_for_owned_writer)?,
             adoptions: writer_copy_vec(&self.adoptions, cx, OwnedAdoptionV2::clone_for_owned_writer)?,
             rehearsals: self.rehearsals.clone(),
             correspondences: self.correspondences.clone(),

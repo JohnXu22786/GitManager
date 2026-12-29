@@ -1,9 +1,9 @@
 //! Actual durable writer allocation refusals on the original verified change.
 use crate::product_alloc::{observe_writer_growths_for_test, AllocationContext, AllocationFailure, AllocationFailureKind, AllocationSite};
 use crate::product_decisions::{DecisionEngine, DecisionError, VerifiedChange};
-use crate::product_contract::{CompatibilityReport, DataValue, DecisionStatus, Digest, Expr, Id, RecordRef, SemanticKey, SortKey, Type};
+use crate::product_contract::{CompatibilityReport, DataValue, DecisionStatus, Digest, EntityDefinition, Expr, FieldDefinition, Id, RecordRef, SemanticKey, SortKey, Type};
 use crate::product_runtime::LocalRuntime;
-use crate::product_store::{scope::{OwnedAdoptionV2, OwnedCompositionV2,
+use crate::product_store::{scope::{MetadataAddition, OwnedAdoptionV2, OwnedCompositionV2, OwnedInitializationV2,
     CommonFactAction, CommonFactCertificate, CommonFactPhase, CommonFactPhaseKind, CommonFactSpan,
     OwnedAuxiliary, OwnedCommonStatement, OwnedImplementationCorrespondenceV2,
     OwnedLayerV2, OwnedProjectionDestination, OwnedProjectionRecipe, OwnedSpanEdit, OwnedSpanEndpoint, OwnedStatementKind, OwnedStructuralChange,
@@ -335,6 +335,44 @@ fn manifest_shape(shape: &mut Vec<ExpectedGrowth>, manifest: &OwnedCompositionV2
         }
     }
 }
+fn initialization_shape(shape: &mut Vec<ExpectedGrowth>, prefix: &str, init: &OwnedInitializationV2) {
+    string(shape, format!("{prefix}.operation"), init.operation.len());
+    for (name, digest) in [("layer", &init.layer), ("before_data", &init.before_data),
+        ("after_data", &init.after_data), ("before_schema", &init.before_schema), ("after_schema", &init.after_schema)] {
+        string(shape, format!("{prefix}.{name}"), digest.as_str().len());
+    }
+    vector::<MetadataAddition>(shape, format!("{prefix}.additions.vector"), init.additions.len());
+    for addition in &init.additions {
+        string(shape, format!("{prefix}.addition.entity"), addition.record.entity.len());
+        string(shape, format!("{prefix}.addition.id"), addition.record.record.len());
+        // The values BTreeMap is still a legacy clone, not a reached writer allocation.
+    }
+    vector::<EntityDefinition>(shape, format!("{prefix}.auxiliary.vector"), init.auxiliary.len());
+    for entity in &init.auxiliary {
+        string(shape, format!("{prefix}.aux.id"), entity.id.len());
+        string(shape, format!("{prefix}.aux.label"), entity.label.len());
+        vector::<FieldDefinition>(shape, format!("{prefix}.aux.fields.vector"), entity.fields.len());
+        for field in &entity.fields {
+            string(shape, format!("{prefix}.aux.field.id"), field.id.len());
+            string(shape, format!("{prefix}.aux.field.label"), field.label.len());
+            type_shape(shape, &format!("{prefix}.aux.field.type"), &field.value_type);
+        }
+        vector::<Vec<Id>>(shape, format!("{prefix}.aux.unique.vector"), entity.unique.len());
+        for tuple in &entity.unique {
+            vector::<Id>(shape, format!("{prefix}.aux.unique.tuple"), tuple.len());
+            for id in tuple { string(shape, format!("{prefix}.aux.unique.id"), id.len()); }
+        }
+        vector::<Expr>(shape, format!("{prefix}.aux.constraints.vector"), entity.constraints.len());
+        for expr in &entity.constraints { expr_shape(shape, &format!("{prefix}.aux.constraint"), expr); }
+    }
+    for (name, digest) in [("business_projection", &init.business_projection), ("original_events", &init.original_events),
+        ("capture_program", &init.capture_program), ("prior_snapshot", &init.prior_snapshot)] {
+        string(shape, format!("{prefix}.{name}"), digest.as_str().len());
+    }
+}
+fn original_initializations(snapshot: &ProjectSnapshot) -> &[OwnedInitializationV2] {
+    snapshot.owned_scope().map(|s| s.initializations.as_slice()).unwrap_or(&[])
+}
 fn original_adoptions(snapshot: &ProjectSnapshot) -> &[OwnedAdoptionV2] {
     snapshot.owned_scope().map(|s| s.adoptions.as_slice()).unwrap_or(&[])
 }
@@ -342,6 +380,11 @@ fn expected_writer_shape(original: &ProjectSnapshot, change: &VerifiedChange) ->
     let mut fixed = Vec::new();
     string(&mut fixed, "magic".into(), original.magic.len());
     string(&mut fixed, "active".into(), original.active_revision.as_str().len());
+    let retained_initializations = original_initializations(original);
+    vector::<OwnedInitializationV2>(&mut fixed, "retained.initializations.vector".into(), retained_initializations.len());
+    for (index, init) in retained_initializations.iter().enumerate() {
+        initialization_shape(&mut fixed, &format!("retained.init.{index}"), init);
+    }
     let retained = original_adoptions(original);
     vector::<OwnedAdoptionV2>(&mut fixed, "retained.adoptions.vector".into(), retained.len());
     for (index, receipt) in retained.iter().enumerate() {
@@ -364,6 +407,14 @@ fn expected_writer_shape(original: &ProjectSnapshot, change: &VerifiedChange) ->
     manifest_shape(&mut fixed, manifest);
     if record {
         if let Some(layer) = layer { layer_shape(&mut fixed, layer); }
+    }
+    if let Some(init) = change.writer_initialization_for_test() {
+        initialization_shape(&mut fixed, "new.init", init);
+        if !record {
+            // The initial Activate fixture appends to a genuinely empty vector.
+            assert!(retained_initializations.is_empty());
+            vector::<OwnedInitializationV2>(&mut fixed, "new.initializations.append".into(), 1);
+        }
     }
     let append = change.writer_adoption_inputs_for_test().map(|(report, graph, initial)| {
         if initial {
@@ -441,6 +492,41 @@ fn assert_receipts(original: &ProjectSnapshot, committed: &ProjectSnapshot, chan
     }
     let manifest = change.writer_manifest_for_test().unwrap();
     let state = committed.owned_scope().unwrap();
+    let old_inits = original_initializations(original);
+    assert_eq!(&state.initializations[..old_inits.len()], old_inits);
+    let init = match (change.writer_initialization_for_test(), change.writer_adoption_inputs_for_test()) {
+        (Some(want), Some((_, _, true))) => {
+            assert_eq!(state.initializations.len(), old_inits.len() + 1);
+            let installed = state.initializations.last().unwrap();
+            assert_eq!(installed, want);
+            assert_eq!(actual.last().unwrap().initialization.as_ref(), Some(&want.identity().unwrap()));
+            installed
+        }
+        (Some(want), None) => {
+            assert_eq!(state.initializations.len(), old_inits.len());
+            let stored = state.rehearsals.values().find(|r| r.recorded_by == change.plan().id)
+                .unwrap().initialization.as_ref().unwrap();
+            assert_eq!(stored, want);
+            assert_eq!(stored.identity().unwrap(), want.identity().unwrap());
+            stored
+        }
+        (None, Some((_, _, false))) => {
+            assert_eq!(state.initializations.as_slice(), old_inits);
+            assert_eq!(old_inits.len(), 1, "real archived policy fixture contains one original initialization");
+            &state.initializations[0]
+        }
+        _ => panic!("unexpected owner of initialization in selected durable writer route"),
+    };
+    let mut init_shape = Vec::new();
+    initialization_shape(&mut init_shape, "observed", init);
+    eprintln!("WRITER_INITIALIZATION retained={} additions={} value_entries_legacy={} auxiliary={} fields={} unique_tuples={} unique_ids={} constraints={} type_boxes={} identity={}",
+        old_inits.len(), init.additions.len(), init.additions.iter().map(|a| a.values.len()).sum::<usize>(),
+        init.auxiliary.len(), init.auxiliary.iter().map(|e| e.fields.len()).sum::<usize>(),
+        init.auxiliary.iter().map(|e| e.unique.len()).sum::<usize>(),
+        init.auxiliary.iter().flat_map(|e| &e.unique).map(Vec::len).sum::<usize>(),
+        init.auxiliary.iter().map(|e| e.constraints.len()).sum::<usize>(),
+        init_shape.iter().filter(|g| g.site == AllocationSite::Box && g.label.starts_with("observed.aux.field.type")).count(),
+        init.identity().unwrap().as_str());
     let stored = if change.writer_adoption_inputs_for_test().is_some() {
         let receipt = actual.last().unwrap();
         state.compositions.get(&receipt.composition).unwrap()
@@ -582,13 +668,15 @@ fn run_writer_allocation_controls(
             assert!(manifest.correspondences.is_empty());
         }
         let labels: &[&str] = match route {
-            "choice_record" => &["manifest.layers.vector", "manifest.operation",
+            "choice_record" => &["new.init.additions.vector", "new.init.addition.id", "new.init.auxiliary.vector",
+                "manifest.layers.vector", "manifest.operation",
                 "layer.request.sources.edits.vector", "layer.lifecycle.before.expr.box",
                 "layer.request.auxiliary.vector", "layer.structure.writers.vector", "layer.certificates.vector",
                 "layer.projections.vector", "layer.projection.host_type.box",
                 "layer.actions.vector", "layer.action.guards.vector", "layer.action.phases.vector",
                 "layer.phase.edit", "layer.outcome"],
-            "choice_activate" => &["layer.structure.edits.before.root.type.entity",
+            "choice_activate" => &["new.init.aux.field.id", "new.initializations.append",
+                "layer.structure.edits.before.root.type.entity",
                 "layer.structure.common.before", "layer.structure.writer.field",
                 "layer.structure.changes.vector", "layer.certificate.identity",
                 "layer.projection.candidate.expr.box", "layer.projection.candidate.expr.values.vector",
@@ -598,7 +686,8 @@ fn run_writer_allocation_controls(
                 "new.decisions.vector", "new.compat.records.vector",
                 "new.compat.records.id", "new.compat.fields.vector", "new.compat.fields.entity",
                 "new.adoptions.append"],
-            "evolution" => &["retained.adoptions.vector", "retained.0.decisions.vector",
+            "evolution" => &["retained.initializations.vector", "retained.init.0.before_data",
+                "retained.adoptions.vector", "retained.0.decisions.vector",
                 "retained.0.decisions.id", "retained.0.initialization", "retained.0.compat.records.vector",
                 "manifest.correspondences.vector", "manifest.request.edits.vector",
                 "manifest.edit.before.list_path", "manifest.edit.before.root.type.entity"],
@@ -606,7 +695,7 @@ fn run_writer_allocation_controls(
                 let retained = original_adoptions(&original);
                 assert_eq!(retained.len(), 2);
                 assert!(retained[1].initialization.is_none() && retained[1].decisions.is_empty());
-                &["retained.1.compat.fields.id", "manifest.request.before",
+                &["retained.init.0.aux.fields.vector", "retained.1.compat.fields.id", "manifest.request.before",
                     "manifest.edit.after.kinds", "manifest.edit.after.root.name",
                     "new.compat.events.vector", "new.compat.events.id"]
             }

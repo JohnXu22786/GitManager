@@ -54,6 +54,10 @@ impl PreparedOwnedScopedChangeV2 {
     pub(crate) fn writer_layer_for_test(&self) -> &OwnedLayerV2 {
         &self.layer
     }
+    #[cfg(test)]
+    pub(crate) fn writer_initialization_for_test(&self) -> &OwnedInitializationV2 {
+        &self.initialization
+    }
     pub fn initialized(&self) -> &DataSnapshot {
         &self.execution.initialized
     }
@@ -165,11 +169,14 @@ impl PreparedOwnedScopedChangeV2 {
                 None => self.manifest.clone(),
             },
             seed: self.initialized().identity()?,
-            layer: Some(match writer_allocations {
+            layer: Some(match writer_allocations.as_deref_mut() {
                 Some(cx) => self.layer.clone_for_owned_writer(cx)?,
                 None => self.layer.clone(),
             }),
-            initialization: Some(self.initialization.clone()),
+            initialization: Some(match writer_allocations {
+                Some(cx) => self.initialization.clone_for_owned_writer(cx)?,
+                None => self.initialization.clone(),
+            }),
             compatibility: self.compatibility.clone(),
             recorded_by: plan.id.clone(),
             recorded_revision: self.initialization.adoption_revision,
@@ -432,7 +439,9 @@ impl ProductStore {
                 state
                     .compositions
                     .insert(fresh.manifest.identity()?, fresh.manifest.clone_for_owned_writer(writer_allocations)?);
-                state.initializations.push(fresh.initialization.clone());
+                let initialization = fresh.initialization.clone_for_owned_writer(writer_allocations)?;
+                crate::product_alloc::try_push(&mut state.initializations, initialization, writer_allocations,
+                    crate::product_alloc::AllocationSite::Vector)?;
                 let mut accepted = Vec::new();
                 for decision in decisions.decisions.iter().filter(|d| {
                     d.status == DecisionStatus::Active
