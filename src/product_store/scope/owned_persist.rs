@@ -2691,6 +2691,113 @@ pub(super) fn reconstruct_persisted_history(
     })
 }
 
+// Compare every original program and only the unique additions in their
+// original order. No intermediate owned program list is needed.
+fn program_append_matches(
+    current: &[CapturedProgram],
+    candidate: &[CapturedProgram],
+    additions: &[Option<&CapturedProgram>],
+) -> bool {
+    candidate.starts_with(current)
+        && candidate.get(current.len()..).is_some_and(|tail|
+            tail.len() == additions.len()
+                && tail.iter().zip(additions).all(|(actual, expected)| Some(actual) == *expected))
+}
+
+// The old allocating comparison is available only to the explicitly armed
+// fixture, never to ordinary proof execution or production builds.
+#[cfg(test)]
+std::thread_local! {
+    static PROGRAM_APPEND_ORACLE: std::cell::RefCell<Option<Vec<(String, usize)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_program_append_oracle_for_test<T>(body: impl FnOnce() -> T) -> T {
+    PROGRAM_APPEND_ORACLE.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(Vec::new());
+    });
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            PROGRAM_APPEND_ORACLE.with(|slot| { slot.borrow_mut().take(); });
+        }
+    }
+    let _reset = Reset;
+    let result = body();
+    let observations = PROGRAM_APPEND_ORACLE.with(|slot| slot.borrow_mut().take().unwrap());
+    assert_eq!(observations.len(), 2, "the real fixture visits both locked appends");
+    assert_eq!(observations[0].0, "prefix-evolution");
+    assert_eq!(observations[1].0, "prefix-withdrawal");
+    eprintln!("PROGRAM_APPEND_ORACLE_SUMMARY evolution_unique={} withdrawal_unique={}",
+        observations[0].1, observations[1].1);
+    result
+}
+
+#[cfg(test)]
+fn observe_program_append_oracle(
+    current: &[CapturedProgram],
+    candidate: &[CapturedProgram],
+    inputs: [&CapturedProgram; 3],
+    operation: &str,
+    additions: &[Option<&CapturedProgram>],
+) {
+    PROGRAM_APPEND_ORACLE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(observations) = slot.as_mut() else { return; };
+
+        // Freeze the original allocating algorithm independently of the
+        // borrowed implementation, including revision dedup and order.
+        let mut expected = current.to_vec();
+        let mut revisions = current.iter().map(revision)
+            .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>().unwrap();
+        let mut input_digests = Vec::new();
+        let mut inserted = Vec::new();
+        for program in inputs {
+            let id = revision(program).unwrap();
+            input_digests.push(id.clone());
+            let unique = revisions.insert(id);
+            inserted.push(unique);
+            if unique { expected.push(program.clone()); }
+        }
+        assert!(!current.is_empty());
+        assert_eq!(expected, candidate);
+        let compare = |actual: &[CapturedProgram]| {
+            let old = actual == expected.as_slice();
+            assert_eq!(program_append_matches(current, actual, additions), old);
+            old
+        };
+        assert!(compare(candidate));
+        let mut missing = candidate.to_vec();
+        assert!(missing.pop().is_some());
+        assert!(!compare(&missing));
+
+        let mut extra = candidate.to_vec();
+        extra.push(inputs[0].clone());
+        assert!(!compare(&extra));
+
+        let distinct = candidate.iter().enumerate().find_map(|(i, a)|
+            candidate.iter().enumerate().skip(i + 1).find(|(_, b)| a != *b)
+                .map(|(j, _)| (i, j)));
+        if let Some((i, j)) = distinct {
+            let mut swapped = candidate.to_vec();
+            swapped.swap(i, j);
+            assert!(!compare(&swapped));
+            let mut replaced = candidate.to_vec();
+            replaced[i] = candidate[j].clone();
+            assert!(!compare(&replaced));
+        }
+
+        let unique_count = expected.len() - current.len();
+        assert_eq!(additions.len(), unique_count);
+        eprintln!("PROGRAM_APPEND_ORACLE operation={} current={} candidate={} input={:?} inserted={:?} unique={} missing={} extra=true distinct_swap_replace={}",
+            operation, current.len(), candidate.len(), input_digests, inserted, unique_count,
+            if unique_count > 0 { "last_unique" } else { "retained_prefix" }, distinct.is_some());
+        observations.push((operation.to_owned(), unique_count));
+    });
+}
+
 // The locked writer has just authenticated the old complete registry and the
 // exact new transition. Bind that proof to its one controlled snapshot append
 // instead of replaying every old interval again during candidate admission.
@@ -2717,7 +2824,8 @@ pub(super) fn append_verified_transition(
     let mut registry = registry.clone();
     meter.charge(current.programs.len() as u64)?;
     meter.charge(3)?;
-    let mut expected_programs = current.programs.clone();
+    let mut additions = [None::<&CapturedProgram>; 3];
+    let mut additions_count = 0;
     let mut retained_revisions = current
         .programs
         .iter()
@@ -2730,7 +2838,8 @@ pub(super) fn append_verified_transition(
     ] {
         let id = revision(program)?;
         if retained_revisions.insert(id) {
-            expected_programs.push(program.clone());
+            additions[additions_count] = Some(program);
+            additions_count += 1;
         }
     }
     if candidate.revision != current.revision.checked_add(1).ok_or_else(|| err("transition revision overflow"))?
@@ -2739,12 +2848,18 @@ pub(super) fn append_verified_transition(
         || candidate.clock_day != current.clock_day
         || candidate.artifacts != current.artifacts
         || execution.current() != current
-        || candidate.programs != expected_programs
+        || !program_append_matches(&current.programs, &candidate.programs, &additions[..additions_count])
         || candidate.active_revision != execution.manifest.output
         || candidate.program()? != execution.target()
     {
         return Err(err("candidate differs from the authenticated owned transition"));
     }
+    #[cfg(test)]
+    observe_program_append_oracle(
+        &current.programs, &candidate.programs,
+        [execution.continuation.before(), execution.continuation.after(), execution.target()],
+        &execution.manifest.operation, &additions[..additions_count],
+    );
     let old_scope = current.owned_scope()?;
     let next_scope = candidate.owned_scope()?;
     let manifest = &execution.manifest;

@@ -203,6 +203,11 @@ pub(super) fn verify_snapshot_with_heterogeneous_allocations<'a>(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn with_program_append_oracle_for_test<T>(body: impl FnOnce() -> T) -> T {
+    owned_persist::with_program_append_oracle_for_test(body)
+}
+
 pub(crate) fn verify_appended_transition_with_archive(
     current: &ProjectSnapshot,
     candidate: &ProjectSnapshot,

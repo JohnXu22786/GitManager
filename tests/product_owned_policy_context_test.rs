@@ -594,6 +594,15 @@ fn combined_transition_reuse_genuine_route() {
 }
 
 #[test]
+fn locked_transition_program_append_borrowed_comparison_matches_frozen_oracle() {
+    let fixture = with_program_append_oracle_for_test(|| ordinary_prefix_history_fixture(OrdinaryPrefixHistory::ThreeZero));
+    fixture.current.assert_combined_transition_reuse_for_test(false);
+    assert_eq!(fixture.store.load().unwrap(), fixture.current);
+    assert_eq!(ProductStore::open(fixture.dir.path().join("store")).unwrap().load().unwrap(), fixture.current);
+    assert_eq!(std::fs::read(fixture.dir.path().join("store/CURRENT")).unwrap(), fixture.pointer);
+}
+
+#[test]
 fn owned_writer_allocations_real_transition_routes() {
     let fixture = ordinary_prefix_history_fixture_with_writer_controls(
         OrdinaryPrefixHistory::ThreeZero, writer_allocations::WriterControls::Legacy);
