@@ -37,6 +37,11 @@ impl FallibleValues {
         self.0.is_empty()
     }
 
+    pub(crate) fn try_reserve(&mut self, additional: usize, cx: &mut AllocationContext)
+        -> Result<(), AllocationFailure> {
+        self.0.try_reserve(additional, cx)
+    }
+
     pub(crate) fn get(&self, id: &str) -> Option<&DataValue> {
         self.0.get(id)
     }
@@ -137,6 +142,17 @@ impl FallibleValues {
 /// Deep-copy a validated Product Contract value graph. Stored values have
 /// already passed the Contract depth and collection checks; all actual owned
 /// storage in that graph is still reserved independently here.
+// These labels identify actual recursive value owners, separately from
+// a List's type metadata and enclosing retained initialization field.
+macro_rules! value_owner_range {
+    ($cx:ident, $label:literal, $work:expr) => {{
+        #[cfg(test)]
+        let result = crate::product_alloc::observe_arena_field_for_test($cx, $label, $work);
+        #[cfg(not(test))]
+        let result = ($work)($cx);
+        result
+    }};
+}
 pub(crate) fn try_clone_data_value(
     value: &DataValue,
     cx: &mut AllocationContext,
@@ -150,13 +166,13 @@ pub(crate) fn try_clone_data_value(
         },
         DataValue::Date { days } => DataValue::Date { days: *days },
         DataValue::Reference { entity, record } => DataValue::Reference {
-            entity: try_copy_str(entity, cx, AllocationSite::String)?,
-            record: try_copy_str(record, cx, AllocationSite::String)?,
+            entity: value_owner_range!(cx, "value.reference.entity", |cx|try_copy_str(entity, cx, AllocationSite::String))?,
+            record: value_owner_range!(cx, "value.reference.record", |cx|try_copy_str(record, cx, AllocationSite::String))?,
         },
         DataValue::List { item_type, items } => {
-            let item_type = try_clone_type(item_type, cx)?;
+            let item_type = value_owner_range!(cx, "value.list.type", |cx|try_clone_type(item_type, cx))?;
             let mut copied = Vec::new();
-            try_reserve(&mut copied, items.len(), cx, AllocationSite::Vector)?;
+            value_owner_range!(cx, "value.list.backing", |cx|try_reserve(&mut copied, items.len(), cx, AllocationSite::Vector))?;
             for item in items {
                 let item = try_clone_data_value(item, cx)?;
                 try_push(&mut copied, item, cx, AllocationSite::Vector)?;

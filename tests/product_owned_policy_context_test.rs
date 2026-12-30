@@ -52,7 +52,9 @@ fn policy_context_locked_adoption_preserves_actual_fuel_and_both_tokens() {
 
 // Bounded genuine policy fixture: three roots, seven independently accepted scenes.
 fn archive_policy_small_basis() -> (tempfile::TempDir, ProductStore, CapturedProgram, CapturedProgram) {
-    let (a, b) = pair();
+    archive_policy_small_basis_with_pair(pair())
+}
+fn archive_policy_small_basis_with_pair((a,b):(CapturedProgram,CapturedProgram))->(tempfile::TempDir,ProductStore,CapturedProgram,CapturedProgram){
     let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let store = ProductStore::create(dir.path().join("store"), &a, 20000).unwrap();
     for title in ["live", "reserve", "finished"] {
@@ -635,6 +637,15 @@ fn assert_retained_scene_mints(observations: &[RetainedSceneMintObservation], ki
 }
 
 #[test]
+fn owned_retained_initialization_direct_canonical_and_deep_owner(){
+    let (a,b)=pair();
+    let (_dir,store,a,b)=archive_policy_small_basis_with_pair(common::rich_initialization_pair(a,b));
+    let adopted=archive_policy_adopt_small(&store,&a,&b,false);
+    adopted.assert_retained_initialization_owners_for_test(true);
+    assert_eq!(store.load().unwrap(),adopted);
+}
+
+#[test]
 fn owned_registry_proof_arena_real_transition_clone_refusals(){
     use product_alloc::{AllocationContext,AllocationFailureKind,AllocationSite,with_arena_growths_for_test};
     use product_store::{PointerCodecFailure,StoreError};
@@ -837,6 +848,126 @@ fn owned_registry_recipe_arena_real_transition_refusals(){
             assert_eq!(physical(&path),committed_bytes);
         }
         eprintln!("P5_RECIPE_ARENA_TRANSITION withdrawal={is_withdrawal} actual={trace:?} clone_start={clone_start} append_start={append_start} old_proof={old_proof} exact_retry=true");
+        assert_eq!(physical(&root),saved);
+        assert_eq!(engine(&store).adopt(&store,&change).unwrap(),committed);
+    }
+    assert_eq!(ProductStore::open(&root).unwrap().load().unwrap(),store.load().unwrap());
+}
+
+#[test]
+fn owned_registry_initialization_arena_real_transition_refusals(){
+    use product_alloc::{AllocationContext,AllocationFailureKind,AllocationSite,with_arena_growths_for_test,with_arena_field_ranges_for_test,selected_initialization_faults_for_test};
+    use product_store::{PointerCodecFailure,StoreError};
+    let (a,b)=pair();
+    let (dir,store,a,b)=archive_policy_small_basis_with_pair(common::rich_initialization_pair(a,b));
+    let root=dir.path().join("store");
+    let initial=archive_policy_adopt_small(&store,&a,&b,false);
+    let layer=initial.owned_scope().unwrap().layers.keys().next().unwrap().clone();
+    let physical=|root:&std::path::Path|std::fs::read_dir(root).unwrap().map(|entry|entry.unwrap()).filter_map(|entry|{
+        let name=entry.file_name().into_string().unwrap();
+        if name==".write.lock"{return None;}
+        assert!(entry.file_type().unwrap().is_file());
+        Some((name,std::fs::read(entry.path()).unwrap()))
+    }).collect::<std::collections::BTreeMap<_,_>>();
+    let node_bytes=registry_initialization_node_bytes_for_test();
+    let (next_a,next_b)=evolved(&a,&b,"registry-arena-evolution");
+    for is_withdrawal in [false,true] {
+        let before=store.load().unwrap();
+        let operation=if is_withdrawal{"registry-arena-withdrawal"}else{"registry-arena-evolution"};
+        let change=if is_withdrawal{
+            let (prepared,summary,report)=engine(&store).preview_owned_withdrawal(&store,&layer,operation,ProofBudget::default(),cancel()).unwrap();
+            assert_eq!(report.disposition,CheckDisposition::Ready);
+            engine(&store).prepare_owned_withdrawal(&store,prepared,&summary.retire_decisions,operation).unwrap()
+        }else{
+            let (prepared,report)=engine(&store).prepare_owned_evolution(&store,&next_a,&next_b,&sources(&next_a,&next_b),&layer,operation,ProofBudget::default(),cancel()).unwrap();
+            assert_eq!(report.disposition,CheckDisposition::Ready);
+            engine(&store).prepare_owned_implementation_evolution(&store,prepared,operation).unwrap()
+        };
+        assert_eq!(store.load().unwrap(),before);
+        let saved=physical(&root);
+        let fork=||{
+            let dir=tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            let path=dir.path().join("store");
+            std::fs::create_dir(&path).unwrap();
+            for (name,bytes) in &saved{std::fs::write(path.join(name),bytes).unwrap();}
+            let handle=ProductStore::open(&path).unwrap();
+            assert_eq!(handle.load().unwrap(),before);
+            assert_eq!(physical(&path),saved);
+            (dir,handle)
+        };
+        let adopt=|handle:&ProductStore,cx:&mut AllocationContext|{
+            let mut proof=AllocationContext::new();
+            let mut recipe=AllocationContext::new();
+            let ((result,trace),fields)=with_arena_field_ranges_for_test(||with_arena_growths_for_test(cx,|cx|
+                engine(handle).adopt_with_initialization_allocations_for_test(handle,&change,&mut proof,&mut recipe,cx)));
+            (result,trace,fields,[proof.growth_requests(),recipe.growth_requests()])
+        };
+        let (_control_dir,control)=fork();
+        let mut fresh=AllocationContext::new();
+        let (result,trace,fields,old_cursors)=adopt(&control,&mut fresh);
+        assert_eq!(old_cursors,[3,if is_withdrawal{7}else{5}]);
+        let committed=result.unwrap();
+        committed.assert_retained_initialization_canonical_for_test();
+        assert_eq!(committed.data,before.data);
+        assert_eq!(committed.revision,before.revision+1);
+        assert_eq!(trace.len(),fresh.growth_requests());
+        let clone_start=trace.iter().position(|m|m.stage=="clone-backing").expect("actual candidate registry cloned");
+        assert!(clone_start>0 && trace[..clone_start].iter().all(|m|matches!(m.stage,"insert"|"insert-value")));
+        assert_eq!(trace[clone_start].site,AllocationSite::OrderedMap);
+        let append_start=trace.iter().position(|m|m.stage=="insert-key").expect("actual appended transition key");
+        assert!(append_start>clone_start+1);
+        let clone_keys=trace[clone_start+1..append_start].iter().filter(|m|m.stage=="clone-key").count();
+        assert!(clone_keys>0);
+        assert_eq!(trace[clone_start].bytes,clone_keys*node_bytes);
+        assert!(trace[clone_start+1..append_start].iter().all(|m|matches!(m.stage,"clone-key"|"clone-value")));
+        assert_eq!((trace[append_start].site,trace[append_start].bytes),(AllocationSite::String,64));
+        assert!(trace[append_start+1..].iter().all(|m|matches!(m.stage,"insert"|"insert-value")));
+        assert!(trace.iter().all(|m|m.succeeded));
+        assert!(fields.iter().any(|r|r.field=="addition.value-list"));
+        let selected=selected_initialization_faults_for_test(&trace,&fields);
+        eprintln!("P5_INIT_TRANSITION_PLAN withdrawal={is_withdrawal} reached={} selected={} selected_ordinals={:?} fields={fields:?}",trace.len(),selected.len(),selected.iter().map(|i|i+1).collect::<Vec<_>>());
+        for &i in &selected{
+            let marker=&trace[i];
+            let (dir,handle)=fork();
+            let path=dir.path().join("store");
+            let mut fault=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(marker.ordinal).unwrap(),false);
+            let (result,actual,_,_)=adopt(&handle,&mut fault);
+            let failure=match result{
+                Err(DecisionError::Store(StoreError::PointerCodec(PointerCodecFailure::Allocation(failure))))=>failure,
+                other=>panic!("actual transition clone did not refuse: {other:?}"),
+            };
+            assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,marker.site,Some(marker.bytes)));
+            assert_eq!(fault.first_failure(),Some(failure));
+            assert_eq!(fault.growth_requests(),marker.ordinal);
+            assert_eq!(actual.len(),i+1);
+            assert_eq!(&actual[..i],&trace[..i]);
+            assert_eq!((actual[i].ordinal,actual[i].stage,actual[i].site,actual[i].bytes,actual[i].succeeded),
+                (marker.ordinal,marker.stage,marker.site,marker.bytes,false));
+            assert_eq!(physical(&path),saved);
+            assert_eq!(handle.load().unwrap(),before);
+            assert!(!handle.load().unwrap().operations.contains_key(operation));
+            let (result,retry_trace,_,retry_cursors)=adopt(&handle,&mut fault);
+            assert_eq!(retry_cursors,old_cursors);
+            assert_eq!(result.unwrap(),committed);
+            assert_eq!(retry_trace.len(),trace.len());
+            for (a,b) in retry_trace.iter().zip(&trace){
+                assert_eq!((a.ordinal-marker.ordinal,a.stage,a.site,a.bytes,a.succeeded),(b.ordinal,b.stage,b.site,b.bytes,b.succeeded));
+            }
+            assert_eq!(fault.growth_requests(),marker.ordinal+trace.len());
+            assert_eq!(fault.first_failure(),Some(failure));
+            assert_eq!(ProductStore::open(&path).unwrap().load().unwrap(),committed);
+            let committed_bytes=physical(&path);
+            let committed_growths=fault.growth_requests();
+            let committed_failure=fault.first_failure();
+            let (retry,seen,_,committed_cursors)=adopt(&handle,&mut fault);
+            assert_eq!(committed_cursors,[0,0]);
+            assert_eq!(retry.unwrap(),committed);
+            assert!(seen.is_empty());
+            assert_eq!(fault.growth_requests(),committed_growths);
+            assert_eq!(fault.first_failure(),committed_failure);
+            assert_eq!(physical(&path),committed_bytes);
+        }
+        eprintln!("P5_INIT_ARENA_TRANSITION withdrawal={is_withdrawal} verified={}/{} actual={trace:?} clone_start={clone_start} append_start={append_start} old_cursors={old_cursors:?} exact_retry=true",selected.len(),trace.len());
         assert_eq!(physical(&root),saved);
         assert_eq!(engine(&store).adopt(&store,&change).unwrap(),committed);
     }

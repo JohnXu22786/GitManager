@@ -1493,6 +1493,7 @@ impl OwnedExecutionContext {
         prepared.check_basis(snapshot)?;
         let mut registry_allocations = crate::product_alloc::AllocationContext::new();
         let mut recipe_allocations = crate::product_alloc::AllocationContext::new();
+        let mut initialization_allocations = crate::product_alloc::AllocationContext::new();
         let mut registry = match &snapshot.scope {
             ScopeEnvelope::ScalarV1(s) if *s == ScopeState::default() => {
                 owned_persist::ReconstructedOwned {
@@ -1501,14 +1502,16 @@ impl OwnedExecutionContext {
                     recipes: owned_persist::ArenaRecipeMap::new(),
                     epochs: vec![],
                     manifests: BTreeMap::new(),
-                    initializations: BTreeMap::new(),
+                    initializations: owned_persist::ArenaInitializationMap::new(),
                 }
             }
             ScopeEnvelope::OwnedV2(_) => {
                 let mut meter = ProofMeter::new(prepared.budget, prepared.cancelled.clone())?;
                 std::mem::swap(&mut meter.registry_allocations, &mut registry_allocations);
                 std::mem::swap(&mut meter.recipe_allocations, &mut recipe_allocations);
+                std::mem::swap(&mut meter.initialization_allocations, &mut initialization_allocations);
                 let result = owned_persist::reconstruct(snapshot, &mut meter);
+                std::mem::swap(&mut meter.initialization_allocations, &mut initialization_allocations);
                 std::mem::swap(&mut meter.recipe_allocations, &mut recipe_allocations);
                 std::mem::swap(&mut meter.registry_allocations, &mut registry_allocations);
                 result?
@@ -1528,7 +1531,7 @@ impl OwnedExecutionContext {
             .insert(id.clone(), prepared.manifest.clone());
         registry
             .initializations
-            .insert(id.clone(), prepared.initialization.clone());
+            .try_insert_wire(&id,&prepared.initialization,&mut initialization_allocations)?;
         if let Some(next) = graph {
             next.validate()?;
             if snapshot
@@ -1583,7 +1586,7 @@ impl OwnedExecutionContext {
             .insert(id.clone(), execution.manifest.clone());
         registry
             .initializations
-            .insert(id.clone(), execution.initialization.clone());
+            .try_insert_wire(&id,&execution.initialization,&mut meter.initialization_allocations)?;
         Ok(Self {
             snapshot: snapshot.clone(),
             registry: Arc::new(registry),

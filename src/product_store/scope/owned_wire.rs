@@ -243,6 +243,140 @@ impl OwnedInitializationV2 {
         })
     }
 }
+// Private runtime owner only. The closed fields deliberately mirror the wire
+// declaration; canonical serialization and identity must remain exactly equal.
+// Never grant authority by constructing this retained representation.
+#[derive(Serialize)]
+struct RetainedMetadataAddition {
+    record: RecordRef,
+    values: crate::product_contract::FallibleValues,
+}
+#[derive(Serialize)]
+pub(super) struct RetainedInitialization {
+    version: u32,
+    operation: Id,
+    pub(super) layer: Digest,
+    before_data: Digest,
+    pub(super) after_data: Digest,
+    before_schema: Digest,
+    after_schema: Digest,
+    additions: Vec<RetainedMetadataAddition>,
+    auxiliary: Vec<EntityDefinition>,
+    business_projection: Digest,
+    original_events: Digest,
+    original_records: usize,
+    original_event_count: usize,
+    capture_day: i32,
+    capture_program: Digest,
+    prior_snapshot: Digest,
+    adoption_revision: u64,
+}
+// The observer only records real field growth ranges on an explicitly
+// selected live cursor. It never injects, allocates a surrogate or nests
+// the old per-request writer observer.
+macro_rules! initialization_field {
+    ($cx:ident,$field:expr,$work:expr)=>{{
+        #[cfg(test)]
+        let result=crate::product_alloc::observe_arena_field_for_test($cx,$field,$work);
+        #[cfg(not(test))]
+        let result=($work)($cx);
+        result
+    }}
+}
+fn retained_values<'a>(
+    values:impl ExactSizeIterator<Item=(&'a Id,&'a DataValue)>,cx:&mut crate::product_alloc::AllocationContext,
+)->Result<crate::product_contract::FallibleValues>{
+    let mut output=crate::product_contract::FallibleValues::new();
+    // Both source iterators provide exact length and lexical order. Reserve
+    // once before copying keys/values, so sorted insertion cannot repeatedly
+    // reallocate the growing owner or shift preceding entries.
+    initialization_field!(cx,"addition.map-backing",|cx|output.try_reserve(values.len(),cx))?;
+    for (id,value) in values{
+        let id=initialization_field!(cx,"addition.value-key",|cx|writer_copy_string(id,cx))?;
+        #[cfg(test)]
+        let label=match value{
+            DataValue::Text{..}=>"addition.value-text",
+            DataValue::Reference{..}=>"addition.value-reference",
+            DataValue::List{..}=>"addition.value-list",
+            _=>"addition.value-scalar",
+        };
+        let value=initialization_field!(cx,label,|cx|crate::product_contract::try_clone_data_value_with(value,cx))?;
+        initialization_field!(cx,"addition.map-backing",|cx|output.try_insert(id,value,cx))?;
+    }
+    Ok(output)
+}
+fn retained_auxiliary(entity:&EntityDefinition,cx:&mut crate::product_alloc::AllocationContext)->Result<EntityDefinition>{
+    Ok(EntityDefinition {
+        id: initialization_field!(cx,"auxiliary.id",|cx|writer_copy_string(&entity.id,cx))?,
+        label: initialization_field!(cx,"auxiliary.label",|cx|writer_copy_string(&entity.label,cx))?,
+        fields: initialization_field!(cx,"auxiliary.fields",|cx|writer_copy_vec(&entity.fields,cx,|field,cx|Ok(FieldDefinition{
+            id:initialization_field!(cx,"auxiliary.field.id",|cx|writer_copy_string(&field.id,cx))?,
+            label:initialization_field!(cx,"auxiliary.field.label",|cx|writer_copy_string(&field.label,cx))?,
+            value_type:initialization_field!(cx,"auxiliary.field.type",|cx|crate::product_contract::try_clone_type_with(&field.value_type,cx))?,
+        })))?,
+        unique:initialization_field!(cx,"auxiliary.unique",|cx|writer_copy_vec(&entity.unique,cx,|tuple,cx|
+            writer_copy_vec(tuple,cx,|id,cx|writer_copy_string(id,cx))))?,
+        constraints:initialization_field!(cx,"auxiliary.constraints",|cx|writer_copy_vec(&entity.constraints,cx,writer_copy_expr))?,
+    })
+}
+impl RetainedInitialization {
+    #[cfg(test)]
+    pub(super) fn layout_for_test()->(usize,usize,usize,usize){
+        (std::mem::size_of::<Self>(),std::mem::size_of::<OwnedInitializationV2>(),
+         std::mem::size_of::<RetainedMetadataAddition>(),std::mem::size_of::<MetadataAddition>())
+    }
+    pub(super) fn identity(&self)->Result<Digest>{
+        identity("owned-scope-initialization/2",self)
+    }
+    pub(super) fn from_wire(wire:&OwnedInitializationV2,cx:&mut crate::product_alloc::AllocationContext)->Result<Self>{
+        Ok(Self{
+            version:wire.version,
+            operation:initialization_field!(cx,"operation",|cx|writer_copy_string(&wire.operation,cx))?,
+            layer:initialization_field!(cx,"layer",|cx|wire.layer.try_copy_with(cx))?,
+            before_data:initialization_field!(cx,"before_data",|cx|wire.before_data.try_copy_with(cx))?,
+            after_data:initialization_field!(cx,"after_data",|cx|wire.after_data.try_copy_with(cx))?,
+            before_schema:initialization_field!(cx,"before_schema",|cx|wire.before_schema.try_copy_with(cx))?,
+            after_schema:initialization_field!(cx,"after_schema",|cx|wire.after_schema.try_copy_with(cx))?,
+            additions:initialization_field!(cx,"additions",|cx|writer_copy_vec(&wire.additions,cx,|addition,cx|Ok(RetainedMetadataAddition{
+                record:initialization_field!(cx,"addition.record",|cx|writer_copy_record_ref(&addition.record,cx))?,
+                values:retained_values(addition.values.iter(),cx)?,
+            })))?,
+            auxiliary:initialization_field!(cx,"auxiliary",|cx|writer_copy_vec(&wire.auxiliary,cx,retained_auxiliary))?,
+            business_projection:initialization_field!(cx,"business_projection",|cx|wire.business_projection.try_copy_with(cx))?,
+            original_events:initialization_field!(cx,"original_events",|cx|wire.original_events.try_copy_with(cx))?,
+            original_records:wire.original_records,
+            original_event_count:wire.original_event_count,
+            capture_day:wire.capture_day,
+            capture_program:initialization_field!(cx,"capture_program",|cx|wire.capture_program.try_copy_with(cx))?,
+            prior_snapshot:initialization_field!(cx,"prior_snapshot",|cx|wire.prior_snapshot.try_copy_with(cx))?,
+            adoption_revision:wire.adoption_revision,
+        })
+    }
+    pub(super) fn try_clone_with(&self,cx:&mut crate::product_alloc::AllocationContext)->Result<Self>{
+        Ok(Self{
+            version:self.version,
+            operation:initialization_field!(cx,"operation",|cx|writer_copy_string(&self.operation,cx))?,
+            layer:initialization_field!(cx,"layer",|cx|self.layer.try_copy_with(cx))?,
+            before_data:initialization_field!(cx,"before_data",|cx|self.before_data.try_copy_with(cx))?,
+            after_data:initialization_field!(cx,"after_data",|cx|self.after_data.try_copy_with(cx))?,
+            before_schema:initialization_field!(cx,"before_schema",|cx|self.before_schema.try_copy_with(cx))?,
+            after_schema:initialization_field!(cx,"after_schema",|cx|self.after_schema.try_copy_with(cx))?,
+            additions:initialization_field!(cx,"additions",|cx|writer_copy_vec(&self.additions,cx,|addition,cx|Ok(RetainedMetadataAddition{
+                record:initialization_field!(cx,"addition.record",|cx|writer_copy_record_ref(&addition.record,cx))?,
+                values:retained_values(addition.values.iter(),cx)?,
+            })))?,
+            auxiliary:initialization_field!(cx,"auxiliary",|cx|writer_copy_vec(&self.auxiliary,cx,retained_auxiliary))?,
+            business_projection:initialization_field!(cx,"business_projection",|cx|self.business_projection.try_copy_with(cx))?,
+            original_events:initialization_field!(cx,"original_events",|cx|self.original_events.try_copy_with(cx))?,
+            original_records:self.original_records,
+            original_event_count:self.original_event_count,
+            capture_day:self.capture_day,
+            capture_program:initialization_field!(cx,"capture_program",|cx|self.capture_program.try_copy_with(cx))?,
+            prior_snapshot:initialization_field!(cx,"prior_snapshot",|cx|self.prior_snapshot.try_copy_with(cx))?,
+            adoption_revision:self.adoption_revision,
+        })
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OwnedAdoptionV2 {

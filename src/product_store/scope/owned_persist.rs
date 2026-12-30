@@ -55,23 +55,50 @@ fn validate_interval_once(
 }
 pub(super) type ArenaProofMap = crate::product_alloc::FallibleArenaMap<Digest, Arc<PreparedOwnedPreview>>;
 pub(super) type ArenaRecipeMap = crate::product_alloc::FallibleArenaMap<Digest, OwnedExecutionRecipe>;
+pub(super) struct ArenaInitializationMap(crate::product_alloc::FallibleArenaMap<Digest,owned_wire::RetainedInitialization>);
+impl ArenaInitializationMap{
+    pub(super) const fn new()->Self{Self(crate::product_alloc::FallibleArenaMap::new())}
+    pub(super) fn get(&self,key:&Digest)->Option<&owned_wire::RetainedInitialization>{self.0.get(key)}
+    pub(super) fn contains_key(&self,key:&Digest)->bool{self.0.contains_key(key)}
+    pub(super) fn try_insert_wire_owned_key(&mut self,key:Digest,value:&OwnedInitializationV2,cx:&mut crate::product_alloc::AllocationContext)->Result<Option<owned_wire::RetainedInitialization>>{
+        self.0.try_insert_deep_value(key,cx,|cx|owned_wire::RetainedInitialization::from_wire(value,cx))
+    }
+    pub(super) fn try_insert_wire(&mut self,key:&Digest,value:&OwnedInitializationV2,cx:&mut crate::product_alloc::AllocationContext)->Result<Option<owned_wire::RetainedInitialization>>{
+        self.0.try_insert_deep_copy_key(key,cx,Digest::try_copy_with,|cx|owned_wire::RetainedInitialization::from_wire(value,cx))
+    }
+    pub(super) fn try_clone_with(&self,cx:&mut crate::product_alloc::AllocationContext)->Result<Self>{
+        Ok(Self(self.0.try_clone_deep_with(cx,Digest::try_copy_with,owned_wire::RetainedInitialization::try_clone_with)?))
+    }
+    #[cfg(test)]
+    pub(super) fn node_bytes_for_test()->usize{
+        crate::product_alloc::FallibleArenaMap::<Digest,owned_wire::RetainedInitialization>::node_bytes_for_test()
+    }
+}
+impl serde::Serialize for ArenaInitializationMap{
+    fn serialize<S:serde::Serializer>(&self,serializer:S)->std::result::Result<S::Ok,S::Error>{
+        use serde::ser::SerializeMap;
+        let mut map=serializer.serialize_map(Some(self.0.len()))?;
+        for (key,value) in self.0.iter(){map.serialize_entry(key,value)?;}
+        map.end()
+    }
+}
 pub(crate) struct ReconstructedOwned {
     pub snapshot: Digest,
     pub recipes: ArenaRecipeMap,
     pub epochs: Vec<OwnedProducerEpoch>,
     pub proofs: ArenaProofMap,
     pub manifests: BTreeMap<Digest, OwnedCompositionV2>,
-    pub initializations: BTreeMap<Digest, OwnedInitializationV2>,
+    pub initializations: ArenaInitializationMap,
 }
 impl ReconstructedOwned {
-    fn clone_for_update(&self, allocations:&mut crate::product_alloc::AllocationContext, recipe_allocations:&mut crate::product_alloc::AllocationContext)->Result<Self>{
+    fn clone_for_update(&self, allocations:&mut crate::product_alloc::AllocationContext, recipe_allocations:&mut crate::product_alloc::AllocationContext, initialization_allocations:&mut crate::product_alloc::AllocationContext)->Result<Self>{
         Ok(Self {
             snapshot:self.snapshot.clone(),
             recipes:self.recipes.try_clone_with(recipe_allocations,Digest::try_copy_with,OwnedExecutionRecipe::clone)?,
             epochs:self.epochs.clone(),
             proofs:self.proofs.try_clone_with(allocations,Digest::try_copy_with,Arc::clone)?,
             manifests:self.manifests.clone(),
-            initializations:self.initializations.clone(),
+            initializations:self.initializations.try_clone_with(initialization_allocations)?,
         })
     }
 }
@@ -2465,7 +2492,7 @@ fn bind_plan(
 fn check_correspondence(
     proof: &OwnedCorrespondenceV2,
     manifest: &OwnedCompositionV2,
-    init: &OwnedInitializationV2,
+    init: &owned_wire::RetainedInitialization,
     prepared: &PreparedOwnedPreview,
 ) -> Result<()> {
     let b = &manifest.basis.frozen;
@@ -2839,7 +2866,7 @@ pub(super) fn append_verified_transition(
         .saturating_add(registry.proofs.len())
         .saturating_add(registry.epochs.len());
     meter.charge((shared_entries as u64).saturating_mul(64))?;
-    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations)?;
+    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations,&mut meter.initialization_allocations)?;
     meter.charge(current.programs.len() as u64)?;
     meter.charge(3)?;
     let mut additions = [None::<&CapturedProgram>; 3];
@@ -2928,7 +2955,7 @@ pub(super) fn append_verified_transition(
     let output = manifest.output.clone();
     if registry.recipes.try_insert_copy_key(&output,&mut meter.recipe_allocations,Digest::try_copy_with,||OwnedExecutionRecipe::Transition(execution.clone()))?.is_some()
         || registry.manifests.insert(output.clone(), manifest.clone()).is_some()
-        || registry.initializations.insert(output.clone(), execution.initialization.clone()).is_some()
+        || registry.initializations.try_insert_wire(&output,&execution.initialization,&mut meter.initialization_allocations)?.is_some()
     {
         return Err(err("appended transition duplicates a retained executable"));
     }
@@ -3034,7 +3061,7 @@ pub(super) fn validate_appended_applied_transition(
     }
 
     owned_replay::validate_applied_event_append(recipe, before, snapshot, meter)?;
-    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations)?;
+    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations,&mut meter.initialization_allocations)?;
     registry.snapshot = canonical_digest(IdentityDomain::Data, snapshot)?;
     Ok(registry)
 }
@@ -3110,7 +3137,7 @@ macro_rules! reconstruct_body {
         epochs: std::mem::take(&mut $meter.epoch_buffer),
         proofs: ArenaProofMap::new(),
         manifests: BTreeMap::new(),
-        initializations: BTreeMap::new(),
+        initializations: ArenaInitializationMap::new(),
     };
     let mut previous_revision = None;
     let mut initialization_index = 0;
@@ -3319,7 +3346,7 @@ $($transition_slot)*
             .insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $manifest.clone());
         $result
             .initializations
-            .insert($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $init.clone());
+            .try_insert_wire_owned_key($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $init, &mut $meter.initialization_allocations)?;
         $result.epochs.push(OwnedProducerEpoch {
             output: {
                 #[cfg(test)]
@@ -3455,7 +3482,7 @@ $($prospective_arc)*
             .insert($proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $proof.$manifest.clone());
         $result
             .initializations
-            .insert($proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $init.clone());
+            .try_insert_wire_owned_key($proof.$manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $init, &mut $meter.initialization_allocations)?;
     }
     for receipt in $state.correspondences.values() {
         let $prepared = $result

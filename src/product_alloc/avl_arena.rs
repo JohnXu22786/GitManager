@@ -11,6 +11,7 @@ pub(crate) struct ArenaGrowthForTest {
 }
 #[cfg(test)]
 thread_local! {
+    static ARENA_FIELD_RANGES: std::cell::RefCell<Option<Vec<ArenaFieldRangeForTest>>> = const {std::cell::RefCell::new(None)};
     static ARENA_GROWTHS: std::cell::RefCell<Option<Vec<ArenaGrowthForTest>>> = const {std::cell::RefCell::new(None)};
     static ARENA_SELECTED_EXTERNAL: std::cell::Cell<Option<*const AllocationContext>> = const {std::cell::Cell::new(None)};
     static ARENA_FOREIGN_BINDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
@@ -20,6 +21,61 @@ thread_local! {
     static ENTRY_EDGES: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
     static LOOKUP_VISITS: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
     static ROTATIONS: std::cell::Cell<Option<usize>> = const {std::cell::Cell::new(None)};
+}
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ArenaFieldRangeForTest {
+    pub field:&'static str, pub first:usize, pub last:usize, pub succeeded:bool,
+}
+#[cfg(test)]
+pub(crate) fn with_arena_field_ranges_for_test<T>(run:impl FnOnce()->T)->(T,Vec<ArenaFieldRangeForTest>){
+    struct Reset;
+    impl Drop for Reset{fn drop(&mut self){ARENA_FIELD_RANGES.with(|v|{v.borrow_mut().take();});}}
+    ARENA_FIELD_RANGES.with(|v|{assert!(v.borrow().is_none());v.replace(Some(Vec::new()));});
+    let _reset=Reset;
+    let result=run();
+    (result,ARENA_FIELD_RANGES.with(|v|v.borrow_mut().take().unwrap()))
+}
+#[cfg(test)]
+pub(crate) fn observe_arena_field_for_test<T,E>(
+    cx:&mut AllocationContext,field:&'static str,run:impl FnOnce(&mut AllocationContext)->Result<T,E>,
+)->Result<T,E>{
+    let enabled=ARENA_FIELD_RANGES.with(|v|v.borrow().is_some())
+        && ARENA_CURSOR.with(|v|v.get().is_some_and(|target|std::ptr::eq(target,cx)));
+    if !enabled{return run(cx);}
+    let before=cx.growth_requests();
+    let result=run(cx);
+    let after=cx.growth_requests();
+    if after>before{
+        ARENA_FIELD_RANGES.with(|v|v.borrow_mut().as_mut().unwrap().push(
+            ArenaFieldRangeForTest{field,first:before+1,last:after,succeeded:result.is_ok()}));
+    }
+    result
+}
+// All reached node/key allocation requests; first/last and actual field-
+// category/site/phase representatives for potentially large deep value walks.
+#[cfg(test)]
+pub(crate) fn selected_initialization_faults_for_test(
+    trace:&[ArenaGrowthForTest],ranges:&[ArenaFieldRangeForTest],
+)->Vec<usize>{
+    let mut selected=Vec::new();
+    let mut classes=Vec::new();
+    for (i,m) in trace.iter().enumerate(){
+        let field=ranges.iter().filter(|r|r.first<=m.ordinal&&m.ordinal<=r.last)
+            .min_by_key(|r|r.last-r.first).map(|r|r.field).unwrap_or("arena");
+        let field=match field{
+            "layer"|"before_data"|"after_data"|"before_schema"|"after_schema"|"business_projection"|"original_events"|"capture_program"|"prior_snapshot"=>"digest",
+            "auxiliary.id"|"auxiliary.label"|"auxiliary.field.id"|"auxiliary.field.label"=>"auxiliary.identifier",
+            other=>other,
+        };
+        let class=(m.stage,m.site,field);
+        let first=!classes.contains(&class);
+        if first{classes.push(class);}
+        if i==0||i+1==trace.len()||first||matches!(m.stage,"insert"|"insert-key"|"clone-backing"|"clone-key"){
+            selected.push(i);
+        }
+    }
+    selected
 }
 #[cfg(test)]
 pub(crate) fn with_arena_growths_for_test<T>(cx:&mut AllocationContext,run:impl FnOnce(&mut AllocationContext)->T)->(T,Vec<ArenaGrowthForTest>){
@@ -87,10 +143,10 @@ pub(crate) fn observe_restored_arena_cursor_for_test(restored:&AllocationContext
 #[cfg(test)]
 pub(crate) fn restored_arena_moves_for_test()->usize{ARENA_RESTORED_MOVES.with(|v|v.get())}
 #[cfg(test)]
-fn arena_work<T>(
+fn arena_work<T,E>(
     stage:&'static str,cx:&mut AllocationContext,
-    run:impl FnOnce(&mut AllocationContext)->Result<T,AllocationFailure>,
-)->Result<T,AllocationFailure>{
+    run:impl FnOnce(&mut AllocationContext)->Result<T,E>,
+)->Result<T,E>{
     if !ARENA_CURSOR.with(|v|v.get().is_some_and(|target|std::ptr::eq(target,cx))){return run(cx);}
     let before=cx.growth_requests();
     // Observe the actual request at its live address, even when a caller
@@ -301,6 +357,52 @@ impl<K:Ord,V> FallibleArenaMap<K,V>{
             #[cfg(not(test))]
             let copied_key=key(&n.key,cx)?;
             nodes.push(Node{key:copied_key,value:value(&n.value),parent:n.parent,left:n.left,right:n.right,height:n.height});
+        }
+        Ok(Self{nodes})
+    }
+    /// The value owner is fallible too, without changing the shallow-copy
+    /// behavior of the proof and execution-recipe arenas.
+    pub(crate) fn try_insert_deep_value<E:From<AllocationFailure>>(
+        &mut self,key:K,cx:&mut AllocationContext,
+        value:impl FnOnce(&mut AllocationContext)->Result<V,E>,
+    )->Result<Option<V>,E>{
+        #[cfg(test)]
+        let value=arena_work("insert-value",cx,value)?;
+        #[cfg(not(test))]
+        let value=value(cx)?;
+        Ok(self.try_insert(key,value,cx)?)
+    }
+    pub(crate) fn try_insert_deep_copy_key<E:From<AllocationFailure>>(
+        &mut self,key:&K,cx:&mut AllocationContext,
+        copy:impl FnOnce(&K,&mut AllocationContext)->Result<K,AllocationFailure>,
+        value:impl FnOnce(&mut AllocationContext)->Result<V,E>,
+    )->Result<Option<V>,E>{
+        #[cfg(test)]
+        let key=arena_work("insert-key",cx,|cx|copy(key,cx))?;
+        #[cfg(not(test))]
+        let key=copy(key,cx)?;
+        self.try_insert_deep_value(key,cx,value)
+    }
+    pub(crate) fn try_clone_deep_with<E:From<AllocationFailure>>(
+        &self,cx:&mut AllocationContext,
+        mut key:impl FnMut(&K,&mut AllocationContext)->Result<K,AllocationFailure>,
+        mut value:impl FnMut(&V,&mut AllocationContext)->Result<V,E>,
+    )->Result<Self,E>{
+        let mut nodes=Vec::new();
+        #[cfg(test)]
+        arena_work("clone-backing",cx,|cx|try_reserve(&mut nodes,self.nodes.len(),cx,AllocationSite::OrderedMap))?;
+        #[cfg(not(test))]
+        try_reserve(&mut nodes,self.nodes.len(),cx,AllocationSite::OrderedMap)?;
+        for n in &self.nodes{
+            #[cfg(test)]
+            let copied_key=arena_work("clone-key",cx,|cx|key(&n.key,cx))?;
+            #[cfg(not(test))]
+            let copied_key=key(&n.key,cx)?;
+            #[cfg(test)]
+            let copied_value=arena_work("clone-value",cx,|cx|value(&n.value,cx))?;
+            #[cfg(not(test))]
+            let copied_value=value(&n.value,cx)?;
+            nodes.push(Node{key:copied_key,value:copied_value,parent:n.parent,left:n.left,right:n.right,height:n.height});
         }
         Ok(Self{nodes})
     }

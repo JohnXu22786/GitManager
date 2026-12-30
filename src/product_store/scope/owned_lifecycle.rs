@@ -39,6 +39,8 @@ pub(super) fn replay_with_lifecycle_admission(
             crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.registry_allocations);
             #[cfg(test)]
             crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.recipe_allocations);
+            #[cfg(test)]
+            crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.initialization_allocations);
             return Err(refuse("lifecycle", "replay meter poisoned"));
         }
     }
@@ -46,6 +48,8 @@ pub(super) fn replay_with_lifecycle_admission(
     crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.registry_allocations);
     #[cfg(test)]
     crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.recipe_allocations);
+    #[cfg(test)]
+    crate::product_alloc::observe_restored_arena_cursor_for_test(&meter.initialization_allocations);
     replayed
 }
 #[derive(Clone)]
