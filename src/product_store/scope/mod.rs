@@ -177,7 +177,7 @@ pub(super) fn verify_snapshot_with_heterogeneous_allocations<'a>(
     heterogeneous_allocations: &mut crate::product_alloc::AllocationContext,
 ) -> Result<Option<ValidatedOwnedArchive<'a>>> {
     verify_snapshot_with_registry_allocations(snapshot, allocations, owner_allocations,
-        heterogeneous_allocations, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new())
+        heterogeneous_allocations, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new())
 }
 
 pub(super) fn verify_snapshot_with_registry_allocations<'a>(
@@ -188,6 +188,7 @@ pub(super) fn verify_snapshot_with_registry_allocations<'a>(
     registry_allocations: &mut crate::product_alloc::AllocationContext,
     recipe_allocations: &mut crate::product_alloc::AllocationContext,
     initialization_allocations: &mut crate::product_alloc::AllocationContext,
+    epoch_allocations: &mut crate::product_alloc::AllocationContext,
 ) -> Result<Option<ValidatedOwnedArchive<'a>>> {
     match snapshot.current_scope()? {
         family::CurrentScope::ScalarV1(_) => {
@@ -209,13 +210,17 @@ pub(super) fn verify_snapshot_with_registry_allocations<'a>(
             std::mem::swap(&mut meter.registry_allocations, registry_allocations);
             std::mem::swap(&mut meter.recipe_allocations, recipe_allocations);
             std::mem::swap(&mut meter.initialization_allocations, initialization_allocations);
+            std::mem::swap(&mut meter.epoch_allocations, epoch_allocations);
             #[cfg(test)]
             let _arena_cursor = crate::product_alloc::bind_arena_cursor_for_test(registry_allocations as *const _,&meter.registry_allocations);
             #[cfg(test)]
             let _recipe_cursor = crate::product_alloc::bind_arena_cursor_for_test(recipe_allocations as *const _,&meter.recipe_allocations);
             #[cfg(test)]
             let _initialization_cursor = crate::product_alloc::bind_arena_cursor_for_test(initialization_allocations as *const _,&meter.initialization_allocations);
+            #[cfg(test)]
+            let _epoch_cursor = crate::product_alloc::bind_arena_cursor_for_test(epoch_allocations as *const _,&meter.epoch_allocations);
             let reconstructed = owned_persist::reconstruct_persisted_history(snapshot, &mut meter);
+            std::mem::swap(&mut meter.epoch_allocations, epoch_allocations);
             std::mem::swap(&mut meter.initialization_allocations, initialization_allocations);
             std::mem::swap(&mut meter.recipe_allocations, recipe_allocations);
             std::mem::swap(&mut meter.registry_allocations, registry_allocations);
@@ -1295,6 +1300,7 @@ pub(super) fn verify_transition_after_apply(
     registry_allocations: &mut crate::product_alloc::AllocationContext,
     recipe_allocations: &mut crate::product_alloc::AllocationContext,
     initialization_allocations: &mut crate::product_alloc::AllocationContext,
+    epoch_allocations: &mut crate::product_alloc::AllocationContext,
 ) -> Result<Option<ValidatedOwnedRegistry>> {
     if !matches!(&before.scope, ScopeEnvelope::OwnedV2(_)) {
         verify_transition(before, after)?;
@@ -1312,13 +1318,18 @@ pub(super) fn verify_transition_after_apply(
     let mut recipe_loan=registry_loan.loan_recipe_allocations(recipe_allocations);
     #[cfg(test)]
     let external_initialization_cursor=initialization_allocations as *const _;
-    let mut meter=recipe_loan.loan_initialization_allocations(initialization_allocations);
+    let mut initialization_loan=recipe_loan.loan_initialization_allocations(initialization_allocations);
+    #[cfg(test)]
+    let external_epoch_cursor=epoch_allocations as *const _;
+    let mut meter=initialization_loan.loan_epoch_allocations(epoch_allocations);
     #[cfg(test)]
     let _arena_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_registry_cursor,&meter.registry_allocations);
     #[cfg(test)]
     let _recipe_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_recipe_cursor,&meter.recipe_allocations);
     #[cfg(test)]
     let _initialization_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_initialization_cursor,&meter.initialization_allocations);
+    #[cfg(test)]
+    let _epoch_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_epoch_cursor,&meter.epoch_allocations);
     let Some(evidence) = owned_replay::AppliedTransitionEvidence::new(
         before, after, operation, step, request, &mut meter,
     )? else {

@@ -386,7 +386,7 @@ impl LockedCurrent<'_> {
             }
             store.finish_current_input(
                 pointer, bytes, false, &mut allocations, &mut AllocationContext::new(), &mut AllocationContext::new(),
-                &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), None,
+                &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), None,
                 |snapshot, _| {
                     store.require_upgrade_complete(snapshot)?;
                     Ok(snapshot == expected)
@@ -464,7 +464,7 @@ impl ProductStore {
             let mut proof = None;
             let snapshot = self.finish_current_input(
                 pointer, bytes, false, &mut allocations, &mut AllocationContext::new(), &mut AllocationContext::new(),
-                &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), Some(&mut proof), |_, _| Ok::<_, StoreError>(()),
+                &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), Some(&mut proof), |_, _| Ok::<_, StoreError>(()),
                 |snapshot, ()| snapshot,
             )?;
             self.require_upgrade_complete(&snapshot)?;
@@ -868,9 +868,16 @@ impl ProductStore {
         allocations:&mut AllocationContext,json_allocations:&mut AllocationContext,
         owner_allocations:&mut AllocationContext,heterogeneous_allocations:&mut AllocationContext,
         registry_allocations:&mut AllocationContext,recipe_allocations:&mut AllocationContext,initialization_allocations:&mut AllocationContext)->Result<ProjectSnapshot>{
+        self.load_with_epoch_allocation_contexts(allocations,json_allocations,owner_allocations,heterogeneous_allocations,registry_allocations,recipe_allocations,initialization_allocations,&mut AllocationContext::new())
+    }
+    #[cfg(test)]
+    pub(crate) fn load_with_epoch_allocation_contexts(&self,
+        allocations:&mut AllocationContext,json_allocations:&mut AllocationContext,
+        owner_allocations:&mut AllocationContext,heterogeneous_allocations:&mut AllocationContext,
+        registry_allocations:&mut AllocationContext,recipe_allocations:&mut AllocationContext,initialization_allocations:&mut AllocationContext,epoch_allocations:&mut AllocationContext)->Result<ProjectSnapshot>{
         let result = self
             .load_current_with_archive_allocations(false, allocations, json_allocations,
-                owner_allocations, heterogeneous_allocations, registry_allocations, recipe_allocations, initialization_allocations, |_, _| Ok(()),
+                owner_allocations, heterogeneous_allocations, registry_allocations, recipe_allocations, initialization_allocations, epoch_allocations, |_, _| Ok(()),
                 |snapshot, ()| snapshot)
             .and_then(|snapshot| {
                 self.require_upgrade_complete(&snapshot)?;
@@ -1015,7 +1022,7 @@ impl ProductStore {
     {
         let mut allocations = AllocationContext::new();
         self.load_current_with_archive_allocations(include_archive, &mut allocations,
-            &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), consume, finish)
+            &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), consume, finish)
     }
     fn load_current_with_archive_allocations<T, U, E>(
         &self,
@@ -1027,6 +1034,7 @@ impl ProductStore {
         registry_allocations: &mut AllocationContext,
         recipe_allocations: &mut AllocationContext,
         initialization_allocations: &mut AllocationContext,
+        epoch_allocations: &mut AllocationContext,
         consume: impl FnOnce(
             &ProjectSnapshot,
             Option<&scope::ValidatedOwnedArchive<'_>>,
@@ -1038,7 +1046,7 @@ impl ProductStore {
     {
         let (pointer, bytes) = self.read_current_input(allocations)?;
         self.finish_current_input(pointer, bytes, include_archive, allocations, json_allocations,
-            owner_allocations, heterogeneous_allocations, registry_allocations, recipe_allocations, initialization_allocations, None, consume, finish)
+            owner_allocations, heterogeneous_allocations, registry_allocations, recipe_allocations, initialization_allocations, epoch_allocations, None, consume, finish)
     }
 
     fn read_current_input(&self, allocations: &mut AllocationContext) -> Result<(Pointer, Vec<u8>)> {
@@ -1079,6 +1087,7 @@ impl ProductStore {
         registry_allocations: &mut AllocationContext,
         recipe_allocations: &mut AllocationContext,
         initialization_allocations: &mut AllocationContext,
+        epoch_allocations: &mut AllocationContext,
         mut locked_proof: Option<&mut Option<(Pointer, u64)>>,
         consume: impl FnOnce(
             &ProjectSnapshot, Option<&scope::ValidatedOwnedArchive<'_>>,
@@ -1134,7 +1143,7 @@ impl ProductStore {
             // objects are still independently read by archive admission.
             snapshot.validate_container()?;
             let archive = scope::verify_snapshot_with_registry_allocations(&snapshot, allocations,
-                owner_allocations, heterogeneous_allocations, registry_allocations, recipe_allocations, initialization_allocations)?;
+                owner_allocations, heterogeneous_allocations, registry_allocations, recipe_allocations, initialization_allocations, epoch_allocations)?;
             let owned_registry = archive.as_ref().map(|archive| archive.registry());
             runtime.start(
                 snapshot.program()?,
@@ -1367,6 +1376,7 @@ impl ProductStore {
             &mut AllocationContext::new(),
             &mut AllocationContext::new(),
             &mut AllocationContext::new(),
+            &mut AllocationContext::new(),
             #[cfg(test)]
             None,
         )
@@ -1380,28 +1390,35 @@ impl ProductStore {
         limits: RuntimeLimits,
         fault: FaultPoint,
     ) -> Result<ProjectSnapshot> {
-        self.apply_inner(expected_revision, operation, input, limits, &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), Some(fault))
+        self.apply_inner(expected_revision, operation, input, limits, &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), &mut AllocationContext::new(), Some(fault))
     }
     #[cfg(test)]
     pub(crate) fn apply_with_registry_allocations_for_test(
         &self, expected_revision:u64, operation:&str, input:&SemanticInput, limits:RuntimeLimits,
         registry_allocations:&mut AllocationContext,
     )->Result<ProjectSnapshot>{
-        self.apply_inner(expected_revision,operation,input,limits,registry_allocations,&mut AllocationContext::new(),&mut AllocationContext::new(),None)
+        self.apply_inner(expected_revision,operation,input,limits,registry_allocations,&mut AllocationContext::new(),&mut AllocationContext::new(),&mut AllocationContext::new(),None)
     }
     #[cfg(test)]
     pub(crate) fn apply_with_recipe_allocations_for_test(
         &self, expected_revision:u64, operation:&str, input:&SemanticInput, limits:RuntimeLimits,
         registry_allocations:&mut AllocationContext,recipe_allocations:&mut AllocationContext,
     )->Result<ProjectSnapshot>{
-        self.apply_inner(expected_revision,operation,input,limits,registry_allocations,recipe_allocations,&mut AllocationContext::new(),None)
+        self.apply_inner(expected_revision,operation,input,limits,registry_allocations,recipe_allocations,&mut AllocationContext::new(),&mut AllocationContext::new(),None)
     }
     #[cfg(test)]
     pub(crate) fn apply_with_initialization_allocations_for_test(
         &self, expected_revision:u64, operation:&str, input:&SemanticInput, limits:RuntimeLimits,
         registry_allocations:&mut AllocationContext,recipe_allocations:&mut AllocationContext,initialization_allocations:&mut AllocationContext,
     )->Result<ProjectSnapshot>{
-        self.apply_inner(expected_revision,operation,input,limits,registry_allocations,recipe_allocations,initialization_allocations,None)
+        self.apply_inner(expected_revision,operation,input,limits,registry_allocations,recipe_allocations,initialization_allocations,&mut AllocationContext::new(),None)
+    }
+    #[cfg(test)]
+    pub(crate) fn apply_with_epoch_allocations_for_test(
+        &self, expected_revision:u64, operation:&str, input:&SemanticInput, limits:RuntimeLimits,
+        registry_allocations:&mut AllocationContext,recipe_allocations:&mut AllocationContext,initialization_allocations:&mut AllocationContext,epoch_allocations:&mut AllocationContext,
+    )->Result<ProjectSnapshot>{
+        self.apply_inner(expected_revision,operation,input,limits,registry_allocations,recipe_allocations,initialization_allocations,epoch_allocations,None)
     }
     fn apply_inner(
         &self,
@@ -1412,6 +1429,7 @@ impl ProductStore {
         registry_allocations:&mut AllocationContext,
         recipe_allocations:&mut AllocationContext,
         initialization_allocations:&mut AllocationContext,
+        epoch_allocations:&mut AllocationContext,
         #[cfg(test)] fault: Option<FaultPoint>,
     ) -> Result<ProjectSnapshot> {
         if !valid_id(operation) {
@@ -1479,6 +1497,7 @@ impl ProductStore {
             registry_allocations,
             recipe_allocations,
             initialization_allocations,
+            epoch_allocations,
         )?;
         self.save_after_applied_transition(
             &snapshot,

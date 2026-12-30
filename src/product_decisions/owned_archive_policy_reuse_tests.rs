@@ -87,7 +87,7 @@ impl DecisionEngine<LocalRuntime> {
                         }
                     }
                     Err(StoreError::Invalid(SENTINEL.into()))
-                }, |_| panic!("fresh operation cannot use retry"), &mut None, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), None);
+                }, |_| panic!("fresh operation cannot use retry"), &mut None, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), None);
             assert!(reached);
             let expected = if mode == "payments" && attempt == 0 {
                 "Common factual admission: budget: cumulative proof/initialization budget exhausted"

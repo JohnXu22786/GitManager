@@ -91,11 +91,11 @@ pub(crate) struct ReconstructedOwned {
     pub initializations: ArenaInitializationMap,
 }
 impl ReconstructedOwned {
-    fn clone_for_update(&self, allocations:&mut crate::product_alloc::AllocationContext, recipe_allocations:&mut crate::product_alloc::AllocationContext, initialization_allocations:&mut crate::product_alloc::AllocationContext)->Result<Self>{
+    fn clone_for_update(&self, allocations:&mut crate::product_alloc::AllocationContext, recipe_allocations:&mut crate::product_alloc::AllocationContext, initialization_allocations:&mut crate::product_alloc::AllocationContext,epoch_allocations:&mut crate::product_alloc::AllocationContext)->Result<Self>{
         Ok(Self {
             snapshot:self.snapshot.clone(),
             recipes:self.recipes.try_clone_with(recipe_allocations,Digest::try_copy_with,OwnedExecutionRecipe::clone)?,
-            epochs:self.epochs.clone(),
+            epochs:super::owned_epoch::clone_epoch_vec(&self.epochs,epoch_allocations)?,
             proofs:self.proofs.try_clone_with(allocations,Digest::try_copy_with,Arc::clone)?,
             manifests:self.manifests.clone(),
             initializations:self.initializations.try_clone_with(initialization_allocations)?,
@@ -2866,7 +2866,7 @@ pub(super) fn append_verified_transition(
         .saturating_add(registry.proofs.len())
         .saturating_add(registry.epochs.len());
     meter.charge((shared_entries as u64).saturating_mul(64))?;
-    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations,&mut meter.initialization_allocations)?;
+    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations,&mut meter.initialization_allocations,&mut meter.epoch_allocations)?;
     meter.charge(current.programs.len() as u64)?;
     meter.charge(3)?;
     let mut additions = [None::<&CapturedProgram>; 3];
@@ -2952,14 +2952,17 @@ pub(super) fn append_verified_transition(
     {
         return Err(err("appended transition receipts do not bind the regenerated recipe"));
     }
-    let output = manifest.output.clone();
+    #[cfg(test)]
+    let output = crate::product_alloc::arena_work("epoch-append-output",&mut meter.epoch_allocations,|cx|manifest.output.try_copy_with(cx))?;
+    #[cfg(not(test))]
+    let output = manifest.output.try_copy_with(&mut meter.epoch_allocations)?;
     if registry.recipes.try_insert_copy_key(&output,&mut meter.recipe_allocations,Digest::try_copy_with,||OwnedExecutionRecipe::Transition(execution.clone()))?.is_some()
         || registry.manifests.insert(output.clone(), manifest.clone()).is_some()
         || registry.initializations.try_insert_wire(&output,&execution.initialization,&mut meter.initialization_allocations)?.is_some()
     {
         return Err(err("appended transition duplicates a retained executable"));
     }
-    registry.epochs.push(OwnedProducerEpoch { output, adoption_revision: candidate.revision });
+    super::owned_epoch::try_push_epoch(&mut registry.epochs,OwnedProducerEpoch { output, adoption_revision: candidate.revision },&mut meter.epoch_allocations)?;
     registry.snapshot = canonical_digest(IdentityDomain::Data, candidate)?;
     Ok(registry)
 }
@@ -3061,7 +3064,7 @@ pub(super) fn validate_appended_applied_transition(
     }
 
     owned_replay::validate_applied_event_append(recipe, before, snapshot, meter)?;
-    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations,&mut meter.initialization_allocations)?;
+    let mut registry = registry.clone_for_update(&mut meter.registry_allocations,&mut meter.recipe_allocations,&mut meter.initialization_allocations,&mut meter.epoch_allocations)?;
     registry.snapshot = canonical_digest(IdentityDomain::Data, snapshot)?;
     Ok(registry)
 }
@@ -3347,7 +3350,7 @@ $($transition_slot)*
         $result
             .initializations
             .try_insert_wire_owned_key($manifest.output.try_copy_with(&mut $meter.owner_allocations)?, $init, &mut $meter.initialization_allocations)?;
-        $result.epochs.push(OwnedProducerEpoch {
+        super::owned_epoch::try_push_epoch(&mut $result.epochs,OwnedProducerEpoch {
             output: {
                 #[cfg(test)]
                 let prior = $meter.owner_allocations.growth_requests();
@@ -3357,7 +3360,7 @@ $($transition_slot)*
                 output?
             },
             adoption_revision: receipt.revision,
-        });
+        },&mut $meter.epoch_allocations)?;
     }
     if initialization_index != $state.initializations.len() {
         return Err(err(

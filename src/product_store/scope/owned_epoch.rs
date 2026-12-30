@@ -126,6 +126,42 @@ pub(super) struct OwnedProducerEpoch {
     pub output: Digest,
     pub adoption_revision: u64,
 }
+impl OwnedProducerEpoch {
+    pub(super) fn try_clone_owned_with(&self,cx:&mut crate::product_alloc::AllocationContext)
+        ->std::result::Result<Self,crate::product_alloc::AllocationFailure>{
+        Ok(Self{
+            #[cfg(test)]
+            output:crate::product_alloc::arena_work("epoch-clone-digest",cx,|cx|self.output.try_copy_with(cx))?,
+            #[cfg(not(test))]
+            output:self.output.try_copy_with(cx)?,
+            adoption_revision:self.adoption_revision,
+        })
+    }
+}
+pub(super) fn clone_epoch_vec(epochs:&[OwnedProducerEpoch],cx:&mut crate::product_alloc::AllocationContext)
+    ->std::result::Result<Vec<OwnedProducerEpoch>,crate::product_alloc::AllocationFailure>{
+    use crate::product_alloc::{try_reserve,AllocationSite};
+    let mut copy=Vec::new();
+    #[cfg(test)]
+    crate::product_alloc::arena_work("epoch-clone-backing",cx,|cx|try_reserve(&mut copy,epochs.len(),cx,AllocationSite::Vector))?;
+    #[cfg(not(test))]
+    try_reserve(&mut copy,epochs.len(),cx,AllocationSite::Vector)?;
+    for epoch in epochs{copy.push(epoch.try_clone_owned_with(cx)?);}
+    Ok(copy)
+}
+pub(super) fn try_push_epoch(epochs:&mut Vec<OwnedProducerEpoch>,epoch:OwnedProducerEpoch,cx:&mut crate::product_alloc::AllocationContext)
+    ->std::result::Result<(),crate::product_alloc::AllocationFailure>{
+    use crate::product_alloc::{try_reserve,next_vector_capacity,AllocationSite};
+    if epochs.len()==epochs.capacity(){
+        let additional=next_vector_capacity(epochs.capacity(),cx)?-epochs.len();
+        #[cfg(test)]
+        crate::product_alloc::arena_work("epoch-push-backing",cx,|cx|try_reserve(epochs,additional,cx,AllocationSite::Vector))?;
+        #[cfg(not(test))]
+        try_reserve(epochs,additional,cx,AllocationSite::Vector)?;
+    }
+    epochs.push(epoch);
+    Ok(())
+}
 pub(super) fn err(reason: &str) -> StoreError {
     refuse("owned producer epoch", reason)
 }

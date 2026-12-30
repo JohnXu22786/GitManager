@@ -400,6 +400,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         registry_allocations: &mut crate::product_alloc::AllocationContext,
         recipe_allocations: &mut crate::product_alloc::AllocationContext,
         initialization_allocations: &mut crate::product_alloc::AllocationContext,
+        epoch_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<crate::product_store::FaultPoint>,
     ) -> Result<ProjectSnapshot> {
         self.with_owned_transition(context.clone(), || {
@@ -468,6 +469,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                 registry_allocations,
                 recipe_allocations,
                 initialization_allocations,
+                epoch_allocations,
                 #[cfg(test)]
                 fault,
             )?)
@@ -486,7 +488,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
             ));
         };
         self.adopt_owned_transition(store, change, context,
-            &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), Some(fault))
+            &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), Some(fault))
     }
 
     #[cfg(test)]

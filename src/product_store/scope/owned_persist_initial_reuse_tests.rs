@@ -867,6 +867,7 @@ fn adopt_component(
             &mut crate::product_alloc::AllocationContext::new(),
             &mut crate::product_alloc::AllocationContext::new(),
             &mut crate::product_alloc::AllocationContext::new(),
+            &mut crate::product_alloc::AllocationContext::new(),
             None,
         )
         .unwrap();
@@ -1696,7 +1697,7 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
             let mut recipe=AllocationContext::new();
             assert!(super::super::verify_snapshot_with_registry_allocations(&snapshot,
                 &mut AllocationContext::new(),&mut AllocationContext::new(),&mut AllocationContext::new(),
-                &mut proof,&mut recipe,&mut crate::product_alloc::AllocationContext::new()).unwrap().is_some());
+                &mut proof,&mut recipe,&mut crate::product_alloc::AllocationContext::new(),&mut crate::product_alloc::AllocationContext::new()).unwrap().is_some());
             let expected_proof=proof.growth_requests();
             let expected_recipe=recipe.growth_requests();
             assert!(expected_proof>0 && expected_recipe>0);
@@ -1769,7 +1770,18 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
         let mut initialization=AllocationContext::new();
         assert!(super::super::verify_snapshot_with_registry_allocations(&snapshot,
             &mut AllocationContext::new(),&mut AllocationContext::new(),&mut AllocationContext::new(),
-            &mut proof,&mut recipe,&mut initialization).unwrap().is_some());
+            &mut proof,&mut recipe,&mut initialization,&mut AllocationContext::new()).unwrap().is_some());
+        // Seed the fourth context through an authentic no-buffer replay,
+        // independently of the exact ordinary preflight's old three counts.
+        let mut epoch=AllocationContext::new();
+        {
+            let mut separate=meter();
+            let mut live=separate.loan_epoch_allocations(&mut epoch);
+            let rebuilt=reconstruct_persisted_history(&snapshot,&mut live).unwrap();
+            assert!(!rebuilt.epochs.is_empty());
+        }
+        let epoch_before=(epoch.growth_requests(),epoch.first_failure());
+        assert!(epoch_before.0>0);
         let before=(proof.growth_requests(),recipe.growth_requests(),initialization.growth_requests());
         assert!(before.0>0 && before.1>0 && before.2>0);
         let ((),trace)=crate::product_alloc::with_arena_growths_for_test(&mut initialization,|initialization|{
@@ -1779,7 +1791,8 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
             {
                 let mut proof_loan=raw.loan_registry_allocations(&mut proof);
                 let mut recipe_loan=proof_loan.loan_recipe_allocations(&mut recipe);
-                let mut live=recipe_loan.loan_initialization_allocations(initialization);
+                let mut initialization_loan=recipe_loan.loan_initialization_allocations(initialization);
+                let mut live=initialization_loan.loan_epoch_allocations(&mut epoch);
                 let _observed=crate::product_alloc::bind_arena_cursor_for_test(identity,&live.initialization_allocations);
                 live.with_authenticated_reconstruction(|live|{
                     assert!(context.begin_lifecycle_replay(target,&scenario,&wrong_graph,live).is_err());
@@ -1788,12 +1801,14 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
                     assert_eq!(live.registry_allocations.growth_requests(),0);
                     assert_eq!(live.recipe_allocations.growth_requests(),0);
                     assert_eq!(live.initialization_allocations.growth_requests(),0);
+                    assert_eq!(live.epoch_allocations.growth_requests(),0);
                     let secondary=cancel();
                     let primary;
                     {
                         let mut actual=admission.meter.lock().unwrap();
                         assert_eq!((actual.registry_allocations.growth_requests(),actual.recipe_allocations.growth_requests(),actual.initialization_allocations.growth_requests()),before);
                         assert_eq!(actual.initialization_allocations.first_failure(),first);
+                        assert_eq!((actual.epoch_allocations.growth_requests(),actual.epoch_allocations.first_failure()),epoch_before);
                         primary=actual.cancelled();
                         actual.watch_cancellation(&secondary);
                         match mode{
@@ -1818,14 +1833,232 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
                     assert_eq!(crate::product_alloc::restored_arena_moves_for_test(),1);
                     assert_eq!((live.registry_allocations.growth_requests(),live.recipe_allocations.growth_requests(),live.initialization_allocations.growth_requests()),before);
                     assert_eq!(live.initialization_allocations.first_failure(),first);
+                    assert_eq!((live.epoch_allocations.growth_requests(),live.epoch_allocations.first_failure()),epoch_before);
                     primary.store(false,Ordering::Relaxed);secondary.store(false,Ordering::Relaxed);
                     Ok(())
                 }).unwrap();
             }
             assert_eq!((proof.growth_requests(),recipe.growth_requests(),initialization.growth_requests()),before);
             assert_eq!(initialization.first_failure(),first);
+            assert_eq!((epoch.growth_requests(),epoch.first_failure()),epoch_before);
             eprintln!("P5_INIT_ARENA_REPLAY mode={mode} live_before={before:?} restored=true");
         });
         assert!(trace.is_empty());
+    }
+
+    // The seventh cursor must be observed on the actual nonzero live meter as
+    // well; keep the earlier independently armed proof/recipe cases intact.
+    for mode in 0..4{
+        let mut proof=AllocationContext::new();
+        let mut recipe=AllocationContext::new();
+        let mut initialization=AllocationContext::new();
+        let mut epoch=AllocationContext::new();
+        // The ordinary cold preflight already reserves the complete vector
+        // in the original history domain. Use the actual no-buffer
+        // persisted reconstruction here to reach the new epoch owner.
+        let mut reconstruction=meter();
+        {
+            let mut proof_loan=reconstruction.loan_registry_allocations(&mut proof);
+            let mut recipe_loan=proof_loan.loan_recipe_allocations(&mut recipe);
+            let mut initialization_loan=recipe_loan.loan_initialization_allocations(&mut initialization);
+            let mut live=initialization_loan.loan_epoch_allocations(&mut epoch);
+            let rebuilt=reconstruct_persisted_history(&snapshot,&mut live).unwrap();
+            assert!(!rebuilt.epochs.is_empty());
+        }
+        let before=(proof.growth_requests(),recipe.growth_requests(),initialization.growth_requests(),epoch.growth_requests());
+        assert!(before.0>0 && before.1>0 && before.2>0 && before.3>0);
+        let ((),trace)=crate::product_alloc::with_arena_growths_for_test(&mut epoch,|epoch|{
+            let first=epoch.first_failure();
+            let old_failures=(proof.first_failure(),recipe.first_failure(),initialization.first_failure());
+            let identity=epoch as *const _;
+            let mut raw=meter();
+            {
+                let mut proof_loan=raw.loan_registry_allocations(&mut proof);
+                let mut recipe_loan=proof_loan.loan_recipe_allocations(&mut recipe);
+                let mut initialization_loan=recipe_loan.loan_initialization_allocations(&mut initialization);
+                let mut live=initialization_loan.loan_epoch_allocations(epoch);
+                let _observed=crate::product_alloc::bind_arena_cursor_for_test(identity,&live.epoch_allocations);
+                live.with_authenticated_reconstruction(|live|{
+                    assert!(context.begin_lifecycle_replay(target,&scenario,&wrong_graph,live).is_err());
+                    assert_eq!(crate::product_alloc::restored_arena_moves_for_test(),0);
+                    let admission=context.begin_lifecycle_replay(target,&scenario,&snapshot.decisions,live).unwrap();
+                    assert_eq!(live.registry_allocations.growth_requests(),0);
+                    assert_eq!(live.recipe_allocations.growth_requests(),0);
+                    assert_eq!(live.initialization_allocations.growth_requests(),0);
+                    assert_eq!(live.epoch_allocations.growth_requests(),0);
+                    let secondary=cancel();
+                    let primary;
+                    {
+                        let mut actual=admission.meter.lock().unwrap();
+                        assert_eq!((actual.registry_allocations.growth_requests(),actual.recipe_allocations.growth_requests(),actual.initialization_allocations.growth_requests(),actual.epoch_allocations.growth_requests()),before);
+                        assert_eq!(actual.epoch_allocations.first_failure(),first);
+                        assert_eq!((actual.registry_allocations.first_failure(),actual.recipe_allocations.first_failure(),actual.initialization_allocations.first_failure()),old_failures);
+                        primary=actual.cancelled();
+                        actual.watch_cancellation(&secondary);
+                        match mode{
+                            0=>{let left=actual.remaining_units_for_test();actual.charge(left-1).unwrap();},
+                            1=>primary.store(true,Ordering::Relaxed),
+                            2=>secondary.store(true,Ordering::Relaxed),
+                            _=>{}
+                        }
+                    }
+                    let runtime=LocalRuntime::with_cancellation(primary.clone());
+                    let result=super::super::owned_lifecycle::replay_with_lifecycle_admission(admission,&runtime,target,&scenario,&snapshot.decisions,live);
+                    if mode==3{
+                        let evidence=result.unwrap();
+                        evidence.validate().unwrap();
+                        assert!(!evidence.trace.is_empty());
+                        assert!(evidence.errors.is_empty());
+                    }else{
+                        let expected=if mode==0{"Common factual admission: budget: cumulative proof/initialization budget exhausted"}
+                            else{"Common factual admission: budget: cancelled or cumulative elapsed budget exhausted"};
+                        assert!(matches!(result,Err(StoreError::Invalid(message)) if message==expected));
+                    }
+                    assert_eq!(crate::product_alloc::restored_arena_moves_for_test(),1);
+                    assert_eq!((live.registry_allocations.growth_requests(),live.recipe_allocations.growth_requests(),live.initialization_allocations.growth_requests(),live.epoch_allocations.growth_requests()),before);
+                    assert_eq!(live.epoch_allocations.first_failure(),first);
+                    assert_eq!((live.registry_allocations.first_failure(),live.recipe_allocations.first_failure(),live.initialization_allocations.first_failure()),old_failures);
+                    primary.store(false,Ordering::Relaxed);secondary.store(false,Ordering::Relaxed);
+                    Ok(())
+                }).unwrap();
+            }
+            assert_eq!((proof.growth_requests(),recipe.growth_requests(),initialization.growth_requests(),epoch.growth_requests()),before);
+            assert_eq!(epoch.first_failure(),first);
+            assert_eq!((proof.first_failure(),recipe.first_failure(),initialization.first_failure()),old_failures);
+            eprintln!("P5_EPOCH_REPLAY mode={mode} live_before={before:?} restored=true");
+        });
+        assert!(trace.is_empty());
+    }
+}
+
+#[test]
+fn epoch_vector_preserves_paid_layouts_and_actual_direct_owners(){
+    use crate::product_alloc::{AllocationContext,AllocationFailureKind,AllocationSite,with_arena_growths_for_test,bind_arena_cursor_for_test,next_vector_capacity};
+    use std::num::NonZeroUsize;
+    type Loan=super::common_fact_admission::EpochAllocationLoan<'static>;
+    use super::super::owned_epoch::{clone_epoch_vec,try_push_epoch};
+    assert_eq!(size_of::<OwnedProducerEpoch>(),32);
+    assert_eq!(size_of::<Vec<OwnedProducerEpoch>>(),24);
+    assert_eq!(size_of::<std::slice::Iter<'_,OwnedProducerEpoch>>(),16);
+    assert_eq!(size_of::<std::iter::Enumerate<std::slice::Iter<'_,OwnedProducerEpoch>>>(),24);
+    assert_eq!(size_of::<&[OwnedProducerEpoch]>(),16);
+    assert_eq!(size_of::<&Vec<OwnedProducerEpoch>>(),8);
+    assert_eq!(size_of::<Result<ReconstructedOwned>>(),152);
+    assert_eq!(size_of::<ReconstructedOwned>(),144);
+    assert_eq!(size_of::<Loan>(),16);
+    let capture=crate::product_runtime::capture_meter_layout_for_test::<ProofMeter>();
+    assert_eq!((capture.3,capture.4),(297,432));
+    let mut cx=AllocationContext::new();
+    let overflow=next_vector_capacity(usize::MAX,&mut cx).unwrap_err();
+    assert_eq!((overflow.kind,overflow.site,overflow.requested_bytes),(AllocationFailureKind::CapacityOverflow,AllocationSite::Vector,None));
+    assert_eq!(cx.first_failure(),Some(overflow));
+    assert_eq!(cx.growth_requests(),0);
+    let mut source=Vec::new();
+    let mut cx=AllocationContext::new();
+    for i in 0..9{
+        let id=canonical_digest(IdentityDomain::Data,&i).unwrap();
+        try_push_epoch(&mut source,OwnedProducerEpoch{output:id,adoption_revision:i},&mut cx).unwrap();
+    }
+    assert_eq!(cx.growth_requests(),5);
+    let order=|items:&[OwnedProducerEpoch]|items.iter().map(|e|(e.output.clone(),e.adoption_revision)).collect::<Vec<_>>();
+    let frozen=order(&source);
+    let copy=|cx:&mut AllocationContext|{
+        let id=cx as *const _;
+        with_arena_growths_for_test(cx,|cx|{
+            let _selected=bind_arena_cursor_for_test(id,cx);
+            clone_epoch_vec(&source,cx)
+        })
+    };
+    let mut fresh=AllocationContext::new();
+    let (result,trace)=copy(&mut fresh);
+    assert_eq!(order(&result.unwrap()),frozen);
+    assert_eq!(trace.len(),1+source.len());
+    assert_eq!((trace[0].stage,trace[0].site,trace[0].bytes),("epoch-clone-backing",AllocationSite::Vector,source.len()*32));
+    assert!(trace[1..].iter().all(|m|m.stage=="epoch-clone-digest"&&m.site==AllocationSite::String&&m.bytes==64));
+    for (i,marker) in trace.iter().enumerate(){
+        for sticky in [false,true]{
+            let mut fault=AllocationContext::fail_nth_growth(NonZeroUsize::new(i+1).unwrap(),sticky);
+            let (result,seen)=copy(&mut fault);
+            let failure=result.err().expect("real partial epoch copy refused");
+            assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,marker.site,Some(marker.bytes)));
+            assert_eq!(fault.first_failure(),Some(failure));
+            assert_eq!(&seen[..i],&trace[..i]);
+            assert!(!seen[i].succeeded);
+            assert_eq!(seen.len(),i+1);
+            assert_eq!(order(&source),frozen);
+            let (retry,relative)=if sticky{copy(&mut AllocationContext::new())}else{copy(&mut fault)};
+            assert_eq!(order(&retry.unwrap()),frozen);
+            assert_eq!(relative.len(),trace.len());
+            for (a,b) in relative.iter().zip(&trace){
+                assert_eq!((a.ordinal-if sticky{0}else{i+1},a.stage,a.site,a.bytes,a.succeeded),(b.ordinal,b.stage,b.site,b.bytes,b.succeeded));
+            }
+        }
+    }
+    // A refusing backing growth must not modify the established physical
+    // vector; the moved incoming Digest owner is dropped by Rust once.
+    let mut target=Vec::new();
+    let mut fault=AllocationContext::fail_nth_growth(NonZeroUsize::new(1).unwrap(),false);
+    let failure=try_push_epoch(&mut target,source[0].clone(),&mut fault).unwrap_err();
+    assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,AllocationSite::Vector,Some(32)));
+    assert!(target.is_empty()&&target.capacity()==0);
+    try_push_epoch(&mut target,source[0].clone(),&mut fault).unwrap();
+    assert_eq!(order(&target),frozen[..1]);
+    eprintln!("P5_EPOCH_LAYOUT item={} owner={} result={} loan={} meter={} capture={capture:?} checked_clone={} direct_typed_faults={} ordered=true",
+        size_of::<OwnedProducerEpoch>(),size_of::<Vec<OwnedProducerEpoch>>(),size_of::<Result<OwnedProducerEpoch>>(),size_of::<Loan>(),size_of::<ProofMeter>(),trace.len(),2*trace.len());
+}
+
+impl ProjectSnapshot{
+    pub(crate) fn assert_epoch_vector_canonical_and_fallback_for_test(&self){
+        use crate::product_alloc::{AllocationContext,AllocationFailureKind,AllocationSite,with_arena_growths_for_test,bind_arena_cursor_for_test};
+        let state=self.owned_scope().unwrap();
+        let expected=state.adoptions.iter().map(|a|(&state.compositions[&a.composition].output,a.revision)).collect::<Vec<_>>();
+        let check=|registry:&ReconstructedOwned|{
+            assert_eq!(registry.epochs.iter().map(|e|(&e.output,e.adoption_revision)).collect::<Vec<_>>(),expected);
+            for (id,_) in &expected{
+                assert!(registry.recipes.contains_key(*id));
+            }
+            for pending in state.rehearsals.values(){
+                assert!(!registry.epochs.iter().any(|e|e.output==pending.manifest.output));
+            }
+        };
+        // This actual reconstruction explicitly lacks the storage preflight
+        // epoch buffer. It must reach real geometric growth on the sixth
+        // owner while the old historical Digest ordinals remain independent.
+        let run=|cx:&mut AllocationContext|{
+            let id=cx as *const _;
+            let mut raw=meter();
+            let (result,trace)=with_arena_growths_for_test(cx,|cx|{
+                let mut live=raw.loan_epoch_allocations(cx);
+                let _selected=bind_arena_cursor_for_test(id,&live.epoch_allocations);
+                reconstruct_persisted_history(self,&mut live)
+            });
+            (result,trace,raw.owner_allocations.growth_requests())
+        };
+        let mut fresh=AllocationContext::new();
+        let ((result,trace,old_owner),reached,refused)=observe_historical_epoch_copy_for_test(||run(&mut fresh));
+        let registry=result.unwrap();
+        check(&registry);
+        assert_eq!(trace.len(),fresh.growth_requests());
+        assert_eq!(refused,None);
+        if expected.is_empty(){assert!(trace.is_empty());assert_eq!(reached,None);return;}
+        assert!(reached.is_some());
+        assert!(!trace.is_empty()&&trace.iter().all(|m|m.stage=="epoch-push-backing"&&m.site==AllocationSite::Vector&&m.succeeded));
+        for (i,marker) in trace.iter().enumerate(){
+            let mut fault=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(i+1).unwrap(),false);
+            let ((result,seen,_),first,failed)=observe_historical_epoch_copy_for_test(||run(&mut fault));
+            let failure=match result{Err(StoreError::PointerCodec(crate::product_store::PointerCodecFailure::Allocation(f)))=>f,_=>panic!("actual nonpreallocated epoch growth must refuse")};
+            assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,marker.site,Some(marker.bytes)));
+            assert_eq!(fault.first_failure(),Some(failure));
+            assert_eq!(first,reached);
+            assert_eq!(failed,None);
+            assert_eq!(&seen[..i],&trace[..i]);
+            assert_eq!((seen[i].ordinal,seen[i].stage,seen[i].site,seen[i].bytes,seen[i].succeeded),(marker.ordinal,marker.stage,marker.site,marker.bytes,false));
+            let ((result,relative,owner),first,failed)=observe_historical_epoch_copy_for_test(||run(&mut fault));
+            check(&result.unwrap());
+            assert_eq!((owner,first,failed),(old_owner,reached,None));
+            assert_eq!(relative.len(),trace.len());
+            for (a,b) in relative.iter().zip(&trace){assert_eq!((a.ordinal-marker.ordinal,a.stage,a.site,a.bytes,a.succeeded),(b.ordinal,b.stage,b.site,b.bytes,b.succeeded));}
+        }
+        eprintln!("P5_EPOCH_REAL_FALLBACK epochs={} allocated={trace:?} old_owner={old_owner} old_first_epoch={reached:?} canonical=true",expected.len());
     }
 }

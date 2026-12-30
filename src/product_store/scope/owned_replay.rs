@@ -1494,6 +1494,7 @@ impl OwnedExecutionContext {
         let mut registry_allocations = crate::product_alloc::AllocationContext::new();
         let mut recipe_allocations = crate::product_alloc::AllocationContext::new();
         let mut initialization_allocations = crate::product_alloc::AllocationContext::new();
+        let mut epoch_allocations = crate::product_alloc::AllocationContext::new();
         let mut registry = match &snapshot.scope {
             ScopeEnvelope::ScalarV1(s) if *s == ScopeState::default() => {
                 owned_persist::ReconstructedOwned {
@@ -1510,7 +1511,9 @@ impl OwnedExecutionContext {
                 std::mem::swap(&mut meter.registry_allocations, &mut registry_allocations);
                 std::mem::swap(&mut meter.recipe_allocations, &mut recipe_allocations);
                 std::mem::swap(&mut meter.initialization_allocations, &mut initialization_allocations);
+                std::mem::swap(&mut meter.epoch_allocations, &mut epoch_allocations);
                 let result = owned_persist::reconstruct(snapshot, &mut meter);
+                std::mem::swap(&mut meter.epoch_allocations, &mut epoch_allocations);
                 std::mem::swap(&mut meter.initialization_allocations, &mut initialization_allocations);
                 std::mem::swap(&mut meter.recipe_allocations, &mut recipe_allocations);
                 std::mem::swap(&mut meter.registry_allocations, &mut registry_allocations);
@@ -2503,4 +2506,20 @@ pub(crate) fn assert_checked_retained_target_parity_for_test(
         original.validate_state(target, &actual.seed, actual.clock_day), true,
     );
     Ok(())
+}
+
+#[cfg(test)]
+impl PreparedOwnedScopedChangeV2{
+    pub(crate) fn assert_prepared_epoch_inventory_for_test(&self,snapshot:&ProjectSnapshot){
+        let context=OwnedExecutionContext::for_prepared(snapshot,self,None).unwrap();
+        let output=revision(self.target()).unwrap();
+        assert!(context.registry.recipes.contains_key(&output));
+        assert!(!context.registry.epochs.iter().any(|e|e.output==output));
+        let expected=match &snapshot.scope{
+            ScopeEnvelope::ScalarV1(_)=>0,
+            ScopeEnvelope::OwnedV2(state)=>state.adoptions.len(),
+        };
+        assert_eq!(context.registry.epochs.len(),expected);
+        eprintln!("P5_EPOCH_PREPARED real_prospective=true epochs={expected}");
+    }
 }

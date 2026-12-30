@@ -975,6 +975,139 @@ fn owned_registry_initialization_arena_real_transition_refusals(){
 }
 
 #[test]
+fn owned_registry_epoch_vector_real_transition_refusals(){
+    use product_alloc::{AllocationContext,AllocationFailureKind,AllocationSite,with_arena_growths_for_test};
+    use product_store::{PointerCodecFailure,StoreError};
+    let (dir,store,a,b)=archive_policy_small_basis();
+    let root=dir.path().join("store");
+    let initial=archive_policy_adopt_small(&store,&a,&b,false);
+    let layer=initial.owned_scope().unwrap().layers.keys().next().unwrap().clone();
+    let physical=|root:&std::path::Path|std::fs::read_dir(root).unwrap().map(|entry|entry.unwrap()).filter_map(|entry|{
+        let name=entry.file_name().into_string().unwrap();
+        if name==".write.lock"{return None;}
+        assert!(entry.file_type().unwrap().is_file());
+        Some((name,std::fs::read(entry.path()).unwrap()))
+    }).collect::<std::collections::BTreeMap<_,_>>();
+    let node_bytes=32;
+    let (next_a,next_b)=evolved(&a,&b,"epoch-vector-evolution");
+    for is_withdrawal in [false,true] {
+        let before=store.load().unwrap();
+        let operation=if is_withdrawal{"epoch-vector-withdrawal"}else{"epoch-vector-evolution"};
+        let change=if is_withdrawal{
+            let (prepared,summary,report)=engine(&store).preview_owned_withdrawal(&store,&layer,operation,ProofBudget::default(),cancel()).unwrap();
+            assert_eq!(report.disposition,CheckDisposition::Ready);
+            engine(&store).prepare_owned_withdrawal(&store,prepared,&summary.retire_decisions,operation).unwrap()
+        }else{
+            let (prepared,report)=engine(&store).prepare_owned_evolution(&store,&next_a,&next_b,&sources(&next_a,&next_b),&layer,operation,ProofBudget::default(),cancel()).unwrap();
+            assert_eq!(report.disposition,CheckDisposition::Ready);
+            engine(&store).prepare_owned_implementation_evolution(&store,prepared,operation).unwrap()
+        };
+        assert_eq!(store.load().unwrap(),before);
+        let saved=physical(&root);
+        let fork=||{
+            let dir=tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            let path=dir.path().join("store");
+            std::fs::create_dir(&path).unwrap();
+            for (name,bytes) in &saved{std::fs::write(path.join(name),bytes).unwrap();}
+            let handle=ProductStore::open(&path).unwrap();
+            assert_eq!(handle.load().unwrap(),before);
+            assert_eq!(physical(&path),saved);
+            (dir,handle)
+        };
+        let adopt=|handle:&ProductStore,cx:&mut AllocationContext|{
+            let mut proof=AllocationContext::new();
+            let mut recipe=AllocationContext::new();
+            let mut initialization=AllocationContext::new();
+            let (result,trace)=with_arena_growths_for_test(cx,|cx|
+                engine(handle).adopt_with_epoch_allocations_for_test(handle,&change,&mut proof,&mut recipe,&mut initialization,cx));
+            (result,trace,[proof.growth_requests(),recipe.growth_requests(),initialization.growth_requests()])
+        };
+        let (_control_dir,control)=fork();
+        let mut fresh=AllocationContext::new();
+        let (result,trace,old_proof)=adopt(&control,&mut fresh);
+        assert_eq!(&old_proof[..2],&[3,if is_withdrawal{7}else{5}]);
+        assert!(old_proof[2]>0);
+        let committed=result.unwrap();
+        assert_eq!(committed.data,before.data);
+        assert_eq!(committed.revision,before.revision+1);
+        committed.assert_epoch_vector_canonical_and_fallback_for_test();
+        assert_eq!(trace.len(),fresh.growth_requests());
+        let clone_start=trace.iter().position(|m|m.stage=="epoch-clone-backing").expect("actual candidate epoch vector cloned");
+        assert!(trace[..clone_start].iter().all(|m|m.stage=="epoch-push-backing"&&m.site==AllocationSite::Vector));
+        let append_start=trace.iter().position(|m|m.stage=="epoch-append-output").expect("actual appended epoch output");
+        assert_eq!(trace[clone_start].site,AllocationSite::Vector);
+        assert_eq!(trace[clone_start].bytes,before.owned_scope().unwrap().adoptions.len()*node_bytes);
+        assert_eq!(append_start-clone_start-1,before.owned_scope().unwrap().adoptions.len());
+        assert!(trace[clone_start+1..append_start].iter().all(|m|m.stage=="epoch-clone-digest"&&m.site==AllocationSite::String&&m.bytes==64));
+        assert_eq!((trace[append_start].site,trace[append_start].bytes),(AllocationSite::String,64));
+        assert!(trace[append_start+1..].iter().all(|m|m.stage=="epoch-push-backing"&&m.site==AllocationSite::Vector));
+        assert_eq!(trace.len(),append_start+2,"actual clone exactly full then appended epoch requires backing growth");
+        assert!(trace.iter().all(|m|m.succeeded));
+        for (i,marker) in trace.iter().enumerate(){
+            let (dir,handle)=fork();
+            let path=dir.path().join("store");
+            let mut fault=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(marker.ordinal).unwrap(),false);
+            let (result,actual,_)=adopt(&handle,&mut fault);
+            let failure=match result{
+                Err(DecisionError::Store(StoreError::PointerCodec(PointerCodecFailure::Allocation(failure))))=>failure,
+                other=>panic!("actual transition clone did not refuse: {other:?}"),
+            };
+            assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,marker.site,Some(marker.bytes)));
+            assert_eq!(fault.first_failure(),Some(failure));
+            assert_eq!(fault.growth_requests(),marker.ordinal);
+            assert_eq!(actual.len(),i+1);
+            assert_eq!(&actual[..i],&trace[..i]);
+            assert_eq!((actual[i].ordinal,actual[i].stage,actual[i].site,actual[i].bytes,actual[i].succeeded),
+                (marker.ordinal,marker.stage,marker.site,marker.bytes,false));
+            assert_eq!(physical(&path),saved);
+            assert_eq!(handle.load().unwrap(),before);
+            assert!(!handle.load().unwrap().operations.contains_key(operation));
+            let (result,retry_trace,retry_proof)=adopt(&handle,&mut fault);
+            assert_eq!(retry_proof,old_proof);
+            assert_eq!(result.unwrap(),committed);
+            assert_eq!(retry_trace.len(),trace.len());
+            for (a,b) in retry_trace.iter().zip(&trace){
+                assert_eq!((a.ordinal-marker.ordinal,a.stage,a.site,a.bytes,a.succeeded),(b.ordinal,b.stage,b.site,b.bytes,b.succeeded));
+            }
+            assert_eq!(fault.growth_requests(),marker.ordinal+trace.len());
+            assert_eq!(ProductStore::open(&path).unwrap().load().unwrap(),committed);
+            let committed_bytes=physical(&path);
+            let committed_growths=fault.growth_requests();
+            let committed_failure=fault.first_failure();
+            let (retry,seen,committed_proof)=adopt(&handle,&mut fault);
+            assert_eq!(committed_proof,[0,0,0]);
+            assert_eq!(retry.unwrap(),committed);
+            assert!(seen.is_empty());
+            assert_eq!(fault.growth_requests(),committed_growths);
+            assert_eq!(fault.first_failure(),committed_failure);
+            assert_eq!(physical(&path),committed_bytes);
+        }
+        let (sticky_dir,sticky_handle)=fork();
+        let sticky_path=sticky_dir.path().join("store");
+        let mut sticky=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(trace[0].ordinal).unwrap(),true);
+        let (result,actual,_)=adopt(&sticky_handle,&mut sticky);
+        let failure=match result{Err(DecisionError::Store(StoreError::PointerCodec(PointerCodecFailure::Allocation(failure))))=>failure,other=>panic!("actual sticky epoch refusal: {other:?}")};
+        assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,trace[0].site,Some(trace[0].bytes)));
+        assert_eq!(sticky.first_failure(),Some(failure));
+        assert_eq!(actual.len(),1);
+        assert!(!actual[0].succeeded);
+        assert_eq!(physical(&sticky_path),saved);
+        assert_eq!(sticky_handle.load().unwrap(),before);
+        let mut retry=AllocationContext::new();
+        let (result,reached,retry_old)=adopt(&sticky_handle,&mut retry);
+        assert_eq!(retry_old,old_proof);
+        assert_eq!(reached,trace);
+        assert_eq!(result.unwrap(),committed);
+        assert_eq!(ProductStore::open(&sticky_path).unwrap().load().unwrap(),committed);
+        eprintln!("P5_EPOCH_VECTOR_TRANSITION withdrawal={is_withdrawal} actual={trace:?} clone_start={clone_start} append_start={append_start} old_proof={old_proof:?} exact_retry=true");
+        assert_eq!(physical(&root),saved);
+        assert_eq!(engine(&store).adopt(&store,&change).unwrap(),committed);
+    }
+    assert_eq!(ProductStore::open(&root).unwrap().load().unwrap(),store.load().unwrap());
+}
+
+
+#[test]
 fn combined_transition_reuse_genuine_route() {
     let ((fixture, observations), mints) = with_retained_scene_mints_for_test(|| with_retained_snapshot_borrows_for_test(||
         ordinary_prefix_history_fixture(OrdinaryPrefixHistory::ThreeZero)));
@@ -1369,4 +1502,132 @@ fn actual_locked_retained_boundaries_refuse_changed_fixture_and_retry() {
         assert_eq!(retry, baseline, "restoring the real archive/pointer exactly reproduces observed replay evidence");
         unchanged();
     }
+}
+
+#[test]
+fn owned_registry_epoch_vector_real_cold_warm_and_pending(){
+    use product_alloc::{AllocationContext,AllocationFailureKind,AllocationSite,with_arena_growths_for_test};
+    use product_store::{PointerCodecFailure,StoreError};
+    // Actual paired current/target acceptance before any adoption: prepared
+    // execution includes a recipe but cannot mint an adopted producer epoch.
+    let (pending_dir,pending_store,a,b)=archive_policy_small_basis();
+    let before=pending_store.load().unwrap();
+    let prepared=prepare_with_operation(&pending_store,&a,&b,"epoch-pending");
+    prepared.assert_prepared_epoch_inventory_for_test(&before);
+    let e=engine(&pending_store);
+    let spec=scenario(&pending_store,"epoch-paired",vec![]);
+    let scenes=vec![
+        e.accept_owned_current_scene(&pending_store,&prepared,&spec,Disclosure::Synthetic).unwrap(),
+        e.accept_owned_scene(&pending_store,&prepared,&spec,Disclosure::Synthetic).unwrap(),
+    ];
+    let choice=Choice{id:"epoch-pending".into(),request:"Synthetic operator business choice, separate from lifecycle meaning".into(),rationale:None,scope:prepared.scope(),outcome:DecisionOutcome::Deferred,obligations:vec![],binding:IntentionBinding::ObservedOutcome};
+    let change=e.prepare_owned_rehearsed_choice(&pending_store,prepared,choice,scenes,&[],"epoch-record").unwrap();
+    let pending=e.adopt(&pending_store,&change).unwrap();
+    assert_eq!(pending.owned_scope().unwrap().adoptions.len(),0);
+    assert!(!pending.owned_scope().unwrap().rehearsals.is_empty());
+    pending.assert_epoch_vector_canonical_and_fallback_for_test();
+    assert_eq!(ProductStore::open(pending_dir.path().join("store")).unwrap().load().unwrap(),pending);
+
+    // Separate actual committed multi-epoch history; baseline and applied
+    // event use ordinary native store paths, not fixture-generated registry.
+    let (dir,store,a,b)=archive_policy_small_basis();
+    let initial=archive_policy_adopt_small(&store,&a,&b,false);
+    let layer=initial.owned_scope().unwrap().layers.keys().next().unwrap().clone();
+    let (next_a,next_b)=evolved(&a,&b,"epoch-warm-evolution");
+    let (prepared,report)=engine(&store).prepare_owned_evolution(&store,&next_a,&next_b,&sources(&next_a,&next_b),&layer,"epoch-warm-evolution",ProofBudget::default(),cancel()).unwrap();
+    assert_eq!(report.disposition,CheckDisposition::Ready);
+    let change=engine(&store).prepare_owned_implementation_evolution(&store,prepared,"epoch-warm-evolution").unwrap();
+    let expected=engine(&store).adopt(&store,&change).unwrap();
+    assert_eq!(expected.owned_scope().unwrap().adoptions.len(),2);
+    expected.assert_epoch_vector_canonical_and_fallback_for_test();
+    let root=dir.path().join("store");
+    let physical=|root:&std::path::Path|std::fs::read_dir(root).unwrap().map(|e|e.unwrap()).filter_map(|e|{
+        let name=e.file_name().into_string().unwrap();
+        if name==".write.lock"{return None;}
+        assert!(e.file_type().unwrap().is_file());
+        Some((name,std::fs::read(e.path()).unwrap()))
+    }).collect::<std::collections::BTreeMap<_,_>>();
+    let saved=physical(&root);
+    let load=|cx:&mut AllocationContext|{
+        let (mut history,mut json,mut owner,mut heterogeneous,mut proof,mut recipe,mut initialization)=(AllocationContext::new(),AllocationContext::new(),AllocationContext::new(),AllocationContext::new(),AllocationContext::new(),AllocationContext::new(),AllocationContext::new());
+        let handle=ProductStore::open(&root).unwrap();
+        let (result,trace)=with_arena_growths_for_test(cx,|cx|handle.load_with_epoch_allocation_contexts(&mut history,&mut json,&mut owner,&mut heterogeneous,&mut proof,&mut recipe,&mut initialization,cx));
+        (result,trace,[history.growth_requests(),json.growth_requests(),owner.growth_requests(),heterogeneous.growth_requests(),proof.growth_requests(),recipe.growth_requests(),initialization.growth_requests()])
+    };
+    let mut baseline=AllocationContext::new();
+    let (result,trace,old)=load(&mut baseline);
+    assert_eq!(result.unwrap(),expected);
+    assert!(trace.is_empty()&&baseline.growth_requests()==0&&baseline.first_failure().is_none());
+    let mut armed=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(1).unwrap(),true);
+    let (result,trace,retry_old)=load(&mut armed);
+    assert_eq!(result.unwrap(),expected);
+    assert_eq!(retry_old,old);
+    assert!(old.iter().all(|count|*count>0));
+    assert!(trace.is_empty()&&armed.growth_requests()==0&&armed.first_failure().is_none());
+    assert_eq!(physical(&root),saved);
+    let fork=||{
+        let fork=tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let path=fork.path().join("store");
+        std::fs::create_dir(&path).unwrap();
+        for (name,bytes) in &saved{std::fs::write(path.join(name),bytes).unwrap();}
+        let handle=ProductStore::open(&path).unwrap();
+        assert_eq!(handle.load().unwrap(),expected);
+        assert_eq!(physical(&path),saved);
+        (fork,handle)
+    };
+    let input=invoke("add",[("title".into(),value("epoch vector append"))].into());
+    let operation="epoch-vector-warm-apply";
+    let apply=|handle:&ProductStore,cx:&mut AllocationContext|{
+        let (mut proof,mut recipe,mut initialization)=(AllocationContext::new(),AllocationContext::new(),AllocationContext::new());
+        let (result,trace)=with_arena_growths_for_test(cx,|cx|handle.apply_with_epoch_allocations_for_test(expected.revision,operation,&input,RuntimeLimits::default(),&mut proof,&mut recipe,&mut initialization,cx));
+        (result,trace,[proof.growth_requests(),recipe.growth_requests(),initialization.growth_requests()])
+    };
+    let (_control,handle)=fork();
+    let mut baseline=AllocationContext::new();
+    let (result,trace,old_warm)=apply(&handle,&mut baseline);
+    let committed=result.unwrap();
+    assert!(old_warm.iter().all(|count|*count>0));
+    assert_eq!(committed.revision,expected.revision+1);
+    assert_eq!(committed.data.events.len(),expected.data.events.len()+1);
+    assert_eq!(committed.owned_scope().unwrap(),expected.owned_scope().unwrap());
+    assert_eq!(trace.len(),3,"real warm clone, not full reconstruction fallback");
+    assert_eq!((trace[0].stage,trace[0].site,trace[0].bytes),("epoch-clone-backing",AllocationSite::Vector,64));
+    assert!(trace[1..].iter().all(|m|m.stage=="epoch-clone-digest"&&m.site==AllocationSite::String&&m.bytes==64));
+    for (i,m) in trace.iter().enumerate(){
+        for sticky in [false,true]{
+            let (dir,handle)=fork();
+            let path=dir.path().join("store");
+            let mut fault=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(m.ordinal).unwrap(),sticky);
+            let (result,actual,_)=apply(&handle,&mut fault);
+            let failure=match result{Err(StoreError::PointerCodec(PointerCodecFailure::Allocation(f)))=>f,other=>panic!("warm epoch clone refusal: {other:?}")};
+            assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,m.site,Some(m.bytes)));
+            assert_eq!(fault.first_failure(),Some(failure));
+            assert_eq!(fault.growth_requests(),m.ordinal);
+            assert_eq!(actual.len(),i+1);
+            assert_eq!(&actual[..i],&trace[..i]);
+            assert_eq!((actual[i].ordinal,actual[i].stage,actual[i].site,actual[i].bytes,actual[i].succeeded),(m.ordinal,m.stage,m.site,m.bytes,false));
+            assert_eq!(physical(&path),saved);
+            assert_eq!(handle.load().unwrap(),expected);
+            assert!(!handle.load().unwrap().operations.contains_key(operation));
+            let mut fresh=AllocationContext::new();
+            let retry=if sticky{&mut fresh}else{&mut fault};
+            let offset=retry.growth_requests();
+            let (result,relative,old_retry)=apply(&handle,retry);
+            assert_eq!(result.unwrap(),committed);
+            assert_eq!(old_retry,old_warm);
+            assert_eq!(relative.len(),trace.len());
+            for (a,b) in relative.iter().zip(&trace){assert_eq!((a.ordinal-offset,a.stage,a.site,a.bytes,a.succeeded),(b.ordinal,b.stage,b.site,b.bytes,b.succeeded));}
+            assert_eq!(ProductStore::open(&path).unwrap().load().unwrap(),committed);
+            let after=physical(&path);
+            let before=(retry.growth_requests(),retry.first_failure());
+            let (result,seen,other)=apply(&handle,retry);
+            assert_eq!(result.unwrap(),committed);
+            assert_eq!(other,[0,0,0]);
+            assert!(seen.is_empty());
+            assert_eq!((retry.growth_requests(),retry.first_failure()),before);
+            assert_eq!(physical(&path),after);
+        }
+    }
+    assert_eq!(physical(&root),saved);
+    eprintln!("P5_EPOCH_COLD_WARM pending_no_epoch=true cold_owner_zero=true old={old:?} warm={trace:?} old_warm={old_warm:?} exact_retry=true");
 }

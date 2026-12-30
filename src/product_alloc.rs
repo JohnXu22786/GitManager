@@ -13,6 +13,8 @@ pub use shared::Shared;
 mod avl_arena;
 pub(crate) use avl_arena::FallibleArenaMap;
 #[cfg(test)]
+pub(crate) use avl_arena::arena_work;
+#[cfg(test)]
 pub(crate) use avl_arena::{with_arena_growths_for_test,bind_arena_cursor_for_test,observe_moved_arena_cursor_for_test,observe_restored_arena_cursor_for_test,restored_arena_moves_for_test,with_arena_field_ranges_for_test,observe_arena_field_for_test,ArenaFieldRangeForTest,selected_initialization_faults_for_test};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AllocationSite { Vector, Bytes, String, Formatting, OrderedMap, OrderedSet, Box }
@@ -122,6 +124,11 @@ impl AllocationContext {
             _ => Err(self.record(AllocationFailureKind::CapacityOverflow, site, bytes)),
         }
     }
+}
+/// Compute the next geometric owner extent without changing allocation state
+/// on success. Overflow is a typed failure on the actual caller cursor.
+pub(crate) fn next_vector_capacity(capacity:usize,cx:&mut AllocationContext)->Result<usize,AllocationFailure>{
+    if capacity==0{Ok(1)}else{capacity.checked_mul(2).ok_or_else(||cx.record(AllocationFailureKind::CapacityOverflow,AllocationSite::Vector,None))}
 }
 pub fn try_reserve<T>(values: &mut Vec<T>, additional: usize,
     cx: &mut AllocationContext, site: AllocationSite) -> Result<(), AllocationFailure> {

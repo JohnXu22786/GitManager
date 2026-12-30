@@ -143,7 +143,7 @@ pub(crate) fn observe_restored_arena_cursor_for_test(restored:&AllocationContext
 #[cfg(test)]
 pub(crate) fn restored_arena_moves_for_test()->usize{ARENA_RESTORED_MOVES.with(|v|v.get())}
 #[cfg(test)]
-fn arena_work<T,E>(
+pub(crate) fn arena_work<T,E>(
     stage:&'static str,cx:&mut AllocationContext,
     run:impl FnOnce(&mut AllocationContext)->Result<T,E>,
 )->Result<T,E>{

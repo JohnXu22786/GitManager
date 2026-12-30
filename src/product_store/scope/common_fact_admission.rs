@@ -72,6 +72,7 @@ pub(crate) struct ProofMeter {
     pub(super) registry_allocations: crate::product_alloc::AllocationContext,
     pub(super) recipe_allocations: crate::product_alloc::AllocationContext,
     pub(super) initialization_allocations: crate::product_alloc::AllocationContext,
+    pub(super) epoch_allocations: crate::product_alloc::AllocationContext,
     protected_projections: BTreeMap<(Digest, u64, i32, Digest, Digest, Digest), DataValue>,
     #[cfg(test)]
     adoption_diagnostic: (u64, u8, u32, u8),
@@ -173,6 +174,27 @@ impl ProofMeter{
     }
 }
 
+pub(super) struct EpochAllocationLoan<'a>{
+    meter:&'a mut ProofMeter,
+    external:&'a mut crate::product_alloc::AllocationContext,
+}
+impl std::ops::Deref for EpochAllocationLoan<'_>{
+    type Target=ProofMeter;
+    fn deref(&self)->&ProofMeter{self.meter}
+}
+impl std::ops::DerefMut for EpochAllocationLoan<'_>{
+    fn deref_mut(&mut self)->&mut ProofMeter{self.meter}
+}
+impl Drop for EpochAllocationLoan<'_>{
+    fn drop(&mut self){std::mem::swap(&mut self.meter.epoch_allocations,self.external);}
+}
+impl ProofMeter{
+    pub(super) fn loan_epoch_allocations<'a>(&'a mut self,external:&'a mut crate::product_alloc::AllocationContext)->EpochAllocationLoan<'a>{
+        std::mem::swap(&mut self.epoch_allocations,external);
+        EpochAllocationLoan{meter:self,external}
+    }
+}
+
 impl ProofMeter {
     #[cfg_attr(test, track_caller)]
     pub(super) fn new(budget: ProofBudget, cancelled: Arc<AtomicBool>) -> AdmissionResult<Self> {
@@ -198,6 +220,7 @@ impl ProofMeter {
             registry_allocations: crate::product_alloc::AllocationContext::new(),
             recipe_allocations: crate::product_alloc::AllocationContext::new(),
             initialization_allocations: crate::product_alloc::AllocationContext::new(),
+            epoch_allocations: crate::product_alloc::AllocationContext::new(),
             predecessor: None,
             protected_projections: BTreeMap::new(),
             #[cfg(test)]
@@ -235,6 +258,7 @@ impl ProofMeter {
             registry_allocations: crate::product_alloc::AllocationContext::new(),
             recipe_allocations: crate::product_alloc::AllocationContext::new(),
             initialization_allocations: crate::product_alloc::AllocationContext::new(),
+            epoch_allocations: crate::product_alloc::AllocationContext::new(),
             predecessor: None, protected_projections: BTreeMap::new(),
             #[cfg(test)]
             adoption_diagnostic: self.adoption_diagnostic,
@@ -245,6 +269,7 @@ impl ProofMeter {
             crate::product_alloc::observe_moved_arena_cursor_for_test(&self.registry_allocations,&live.registry_allocations);
             crate::product_alloc::observe_moved_arena_cursor_for_test(&self.recipe_allocations,&live.recipe_allocations);
             crate::product_alloc::observe_moved_arena_cursor_for_test(&self.initialization_allocations,&live.initialization_allocations);
+            crate::product_alloc::observe_moved_arena_cursor_for_test(&self.epoch_allocations,&live.epoch_allocations);
             live
         }
         #[cfg(not(test))]
