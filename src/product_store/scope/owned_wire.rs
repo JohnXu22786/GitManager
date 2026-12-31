@@ -145,6 +145,17 @@ pub struct OwnedCompositionV2 {
     pub output: Digest,
     pub correspondences: Vec<OwnedImplementationCorrespondenceV2>,
 }
+// Selected manifest field ranges are test evidence only. Production keeps
+// the existing copy expressions and field order.
+macro_rules! manifest_field {
+    ($cx:ident,$field:expr,|$arg:ident|$work:expr)=>{{
+        #[cfg(test)]
+        let result=crate::product_alloc::observe_arena_field_for_test($cx,$field,|$arg|$work);
+        #[cfg(not(test))]
+        let result=$work;
+        result
+    }}
+}
 impl OwnedCompositionV2 {
     pub fn identity(&self) -> Result<Digest> {
         identity("owned-scope-composition/2", self)
@@ -159,22 +170,22 @@ impl OwnedCompositionV2 {
             lowering: self.lowering,
             basis: self.basis.clone(),
             transition: self.transition,
-            business: self.business.try_copy_with(cx)?,
-            layers: writer_copy_vec(&self.layers, cx, |id, cx| Ok(id.try_copy_with(cx)?))?,
+            business: manifest_field!(cx,"manifest.business",|cx|self.business.try_copy_with(cx))?,
+            layers: manifest_field!(cx,"manifest.layers",|cx|writer_copy_vec(&self.layers, cx, |id, cx| manifest_field!(cx,"manifest.layer-key",|cx|Ok(id.try_copy_with(cx)?))))?,
             active: self.active.clone(),
-            previous: self.previous.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
-            operation: writer_copy_string(&self.operation, cx)?,
-            runtime: writer_copy_string(&self.runtime, cx)?,
-            driver: writer_copy_string(&self.driver, cx)?,
-            output: self.output.try_copy_with(cx)?,
-            correspondences: writer_copy_vec(&self.correspondences, cx, |correspondence, cx| {
+            previous: manifest_field!(cx,"manifest.previous",|cx|self.previous.as_ref().map(|id| id.try_copy_with(cx)).transpose())?,
+            operation: manifest_field!(cx,"manifest.operation",|cx|writer_copy_string(&self.operation, cx))?,
+            runtime: manifest_field!(cx,"manifest.runtime",|cx|writer_copy_string(&self.runtime, cx))?,
+            driver: manifest_field!(cx,"manifest.driver",|cx|writer_copy_string(&self.driver, cx))?,
+            output: manifest_field!(cx,"manifest.output",|cx|self.output.try_copy_with(cx))?,
+            correspondences: manifest_field!(cx,"manifest.correspondences",|cx|writer_copy_vec(&self.correspondences, cx, |correspondence, cx| {
                 Ok(OwnedImplementationCorrespondenceV2 {
                     version: correspondence.version,
-                    source: correspondence.source.try_copy_with(cx)?,
-                    target: correspondence.target.try_copy_with(cx)?,
-                    sources: writer_copy_source_request(&correspondence.sources, cx)?,
+                    source: manifest_field!(cx,"manifest.correspondence.source",|cx|correspondence.source.try_copy_with(cx))?,
+                    target: manifest_field!(cx,"manifest.correspondence.target",|cx|correspondence.target.try_copy_with(cx))?,
+                    sources: manifest_field!(cx,"manifest.correspondence.sources",|cx|writer_copy_source_request(&correspondence.sources, cx))?,
                 })
-            })?,
+            }))?,
         })
     }
 }
@@ -408,18 +419,18 @@ fn writer_copy_source_request(
     request: &OwnedSourceRequest, cx: &mut crate::product_alloc::AllocationContext,
 ) -> Result<OwnedSourceRequest> {
     Ok(OwnedSourceRequest {
-        before: request.before.try_copy_with(cx)?,
-        after: request.after.try_copy_with(cx)?,
-        root_entity: writer_copy_string(&request.root_entity, cx)?,
-        edits: writer_copy_vec(&request.edits, cx, writer_copy_edit)?,
+        before: manifest_field!(cx,"manifest.request.before",|cx|request.before.try_copy_with(cx))?,
+        after: manifest_field!(cx,"manifest.request.after",|cx|request.after.try_copy_with(cx))?,
+        root_entity: manifest_field!(cx,"manifest.request.root_entity",|cx|writer_copy_string(&request.root_entity, cx))?,
+        edits: manifest_field!(cx,"manifest.request.edits",|cx|writer_copy_vec(&request.edits, cx, writer_copy_edit))?,
     })
 }
 
 fn writer_copy_edit(edit: &OwnedSpanEdit, cx: &mut crate::product_alloc::AllocationContext) -> Result<OwnedSpanEdit> {
     Ok(OwnedSpanEdit {
-        id: writer_copy_string(&edit.id, cx)?,
-        before: writer_copy_endpoint(&edit.before, cx)?,
-        after: writer_copy_endpoint(&edit.after, cx)?,
+        id: manifest_field!(cx,"manifest.edit.id",|cx|writer_copy_string(&edit.id, cx))?,
+        before: manifest_field!(cx,"manifest.edit.before",|cx|writer_copy_endpoint(&edit.before,cx))?,
+        after: manifest_field!(cx,"manifest.edit.after",|cx|writer_copy_endpoint(&edit.after,cx))?,
     })
 }
 
@@ -679,19 +690,19 @@ fn writer_copy_endpoint(
     endpoint: &OwnedSpanEndpoint, cx: &mut crate::product_alloc::AllocationContext,
 ) -> Result<OwnedSpanEndpoint> {
     Ok(OwnedSpanEndpoint {
-        source: endpoint.source.try_copy_with(cx)?,
-        action: writer_copy_string(&endpoint.action, cx)?,
-        list_path: writer_copy_vec(&endpoint.list_path, cx, |index, _| Ok(*index))?,
+        source: manifest_field!(cx,"manifest.endpoint.source",|cx|endpoint.source.try_copy_with(cx))?,
+        action: manifest_field!(cx,"manifest.endpoint.action",|cx|writer_copy_string(&endpoint.action,cx))?,
+        list_path: manifest_field!(cx,"manifest.endpoint.list_path",|cx|writer_copy_vec(&endpoint.list_path,cx,|index,_|Ok(*index)))?,
         start: endpoint.start,
         len: endpoint.len,
-        kinds: writer_copy_vec(&endpoint.kinds, cx, |kind, _| Ok(*kind))?,
-        digest: endpoint.digest.try_copy_with(cx)?,
-        previous: endpoint.previous.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
-        next: endpoint.next.as_ref().map(|id| id.try_copy_with(cx)).transpose()?,
+        kinds: manifest_field!(cx,"manifest.endpoint.kinds",|cx|writer_copy_vec(&endpoint.kinds,cx,|kind,_|Ok(*kind)))?,
+        digest: manifest_field!(cx,"manifest.endpoint.digest",|cx|endpoint.digest.try_copy_with(cx))?,
+        previous: manifest_field!(cx,"manifest.endpoint.previous",|cx|endpoint.previous.as_ref().map(|id|id.try_copy_with(cx)).transpose())?,
+        next: manifest_field!(cx,"manifest.endpoint.next",|cx|endpoint.next.as_ref().map(|id|id.try_copy_with(cx)).transpose())?,
         root: endpoint.root.as_ref().map(|root| -> Result<OwnedRootBinding> {
             Ok(OwnedRootBinding {
-                name: writer_copy_string(&root.name, cx)?,
-                value_type: crate::product_contract::try_clone_type_with(&root.value_type, cx)?,
+                name: manifest_field!(cx,"manifest.endpoint.root.name",|cx|writer_copy_string(&root.name,cx))?,
+                value_type: manifest_field!(cx,"manifest.endpoint.root.type",|cx|crate::product_contract::try_clone_type_with(&root.value_type,cx))?,
             })
         }).transpose()?,
     })

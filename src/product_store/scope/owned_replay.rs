@@ -1495,6 +1495,7 @@ impl OwnedExecutionContext {
         let mut recipe_allocations = crate::product_alloc::AllocationContext::new();
         let mut initialization_allocations = crate::product_alloc::AllocationContext::new();
         let mut epoch_allocations = crate::product_alloc::AllocationContext::new();
+        let mut manifest_allocations = crate::product_alloc::AllocationContext::new();
         let mut registry = match &snapshot.scope {
             ScopeEnvelope::ScalarV1(s) if *s == ScopeState::default() => {
                 owned_persist::ReconstructedOwned {
@@ -1502,7 +1503,7 @@ impl OwnedExecutionContext {
                     proofs: owned_persist::ArenaProofMap::new(),
                     recipes: owned_persist::ArenaRecipeMap::new(),
                     epochs: vec![],
-                    manifests: BTreeMap::new(),
+                    manifests: owned_persist::ArenaManifestMap::new(),
                     initializations: owned_persist::ArenaInitializationMap::new(),
                 }
             }
@@ -1512,7 +1513,9 @@ impl OwnedExecutionContext {
                 std::mem::swap(&mut meter.recipe_allocations, &mut recipe_allocations);
                 std::mem::swap(&mut meter.initialization_allocations, &mut initialization_allocations);
                 std::mem::swap(&mut meter.epoch_allocations, &mut epoch_allocations);
+                std::mem::swap(&mut meter.manifest_allocations, &mut manifest_allocations);
                 let result = owned_persist::reconstruct(snapshot, &mut meter);
+                std::mem::swap(&mut meter.manifest_allocations, &mut manifest_allocations);
                 std::mem::swap(&mut meter.epoch_allocations, &mut epoch_allocations);
                 std::mem::swap(&mut meter.initialization_allocations, &mut initialization_allocations);
                 std::mem::swap(&mut meter.recipe_allocations, &mut recipe_allocations);
@@ -1531,7 +1534,7 @@ impl OwnedExecutionContext {
         )?;
         registry
             .manifests
-            .insert(id.clone(), prepared.manifest.clone());
+            .try_insert_wire(&id, &prepared.manifest, &mut manifest_allocations)?;
         registry
             .initializations
             .try_insert_wire(&id,&prepared.initialization,&mut initialization_allocations)?;
@@ -1586,7 +1589,7 @@ impl OwnedExecutionContext {
         }
         registry
             .manifests
-            .insert(id.clone(), execution.manifest.clone());
+            .try_insert_wire(&id, &execution.manifest, &mut meter.manifest_allocations)?;
         registry
             .initializations
             .try_insert_wire(&id,&execution.initialization,&mut meter.initialization_allocations)?;

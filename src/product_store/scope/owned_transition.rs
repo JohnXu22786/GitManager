@@ -734,6 +734,7 @@ impl ProductStore {
         recipe_allocations: &mut crate::product_alloc::AllocationContext,
         initialization_allocations: &mut crate::product_alloc::AllocationContext,
         epoch_allocations: &mut crate::product_alloc::AllocationContext,
+        manifest_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<FaultPoint>,
     ) -> Result<ProjectSnapshot>
     where
@@ -789,7 +790,10 @@ impl ProductStore {
         let mut initialization_loan=recipe_loan.loan_initialization_allocations(initialization_allocations);
         #[cfg(test)]
         let external_epoch_cursor=epoch_allocations as *const _;
-        let mut meter=initialization_loan.loan_epoch_allocations(epoch_allocations);
+        let mut epoch_loan=initialization_loan.loan_epoch_allocations(epoch_allocations);
+        #[cfg(test)]
+        let external_manifest_cursor=manifest_allocations as *const _;
+        let mut meter=epoch_loan.loan_manifest_allocations(manifest_allocations);
         #[cfg(test)]
         let _arena_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_registry_cursor,&meter.registry_allocations);
         #[cfg(test)]
@@ -798,6 +802,8 @@ impl ProductStore {
         let _initialization_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_initialization_cursor,&meter.initialization_allocations);
         #[cfg(test)]
         let _epoch_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_epoch_cursor,&meter.epoch_allocations);
+        #[cfg(test)]
+        let _manifest_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_manifest_cursor,&meter.manifest_allocations);
         if let Some(token) = &secondary {
             meter.watch_cancellation(token);
         }
@@ -958,7 +964,7 @@ impl ProductStore {
                 locked_current.as_ref(),
             );
             #[cfg(test)]
-            if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="owned_registry_recipe_arena_real_transition_refusals" || name=="owned_registry_initialization_arena_real_transition_refusals" || name=="owned_registry_epoch_vector_real_transition_refusals" || name=="combined_transition_reuse_genuine_route"){
+            if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="owned_registry_recipe_arena_real_transition_refusals" || name=="owned_registry_initialization_arena_real_transition_refusals" || name=="owned_registry_epoch_vector_real_transition_refusals" || name=="owned_registry_manifest_arena_real_transition_refusals" || name=="combined_transition_reuse_genuine_route"){
                 eprintln!("P5_REGISTRY_REAL_CALLBACK_LAYOUT candidate={} bundle={} capsule={} option={} check={} transport={} selector={}",
                     candidate_callback_bytes,size_of_val(&verify_bundle),size_of::<LockedArchivePolicy<'_>>(),
                     size_of::<Option<LockedArchivePolicy<'_>>>(),size_of::<OwnedPolicyCheck<'_>>(),
@@ -1019,7 +1025,7 @@ impl ProductStore {
                 meter.charge(0)
             };
         #[cfg(test)]
-        if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="owned_registry_recipe_arena_real_transition_refusals" || name=="owned_registry_initialization_arena_real_transition_refusals" || name=="owned_registry_epoch_vector_real_transition_refusals" || name=="combined_transition_reuse_genuine_route"){
+        if std::thread::current().name().is_some_and(|name|name=="owned_registry_proof_arena_real_transition_clone_refusals" || name=="owned_registry_recipe_arena_real_transition_refusals" || name=="owned_registry_initialization_arena_real_transition_refusals" || name=="owned_registry_epoch_vector_real_transition_refusals" || name=="owned_registry_manifest_arena_real_transition_refusals" || name=="combined_transition_reuse_genuine_route"){
             eprintln!("P5_REGISTRY_REAL_CHECKPOINT_LAYOUT bytes={} raw_meter_ref={}",size_of_val(&checkpoint),size_of::<&mut ProofMeter>());
         }
         let result = self.save_after_applied_transition_with_checkpoint(

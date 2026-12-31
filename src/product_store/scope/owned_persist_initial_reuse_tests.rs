@@ -868,6 +868,7 @@ fn adopt_component(
             &mut crate::product_alloc::AllocationContext::new(),
             &mut crate::product_alloc::AllocationContext::new(),
             &mut crate::product_alloc::AllocationContext::new(),
+            &mut crate::product_alloc::AllocationContext::new(),
             None,
         )
         .unwrap();
@@ -1365,7 +1366,7 @@ fn original_errors_and_current_frame_remain_visible() {
             })
             .collect(),
         proofs: registry.proofs.try_clone_with(&mut crate::product_alloc::AllocationContext::new(), Digest::try_copy_with, Arc::clone).unwrap(),
-        manifests: registry.manifests.clone(),
+        manifests: registry.manifests.try_clone_with(&mut crate::product_alloc::AllocationContext::new()).unwrap(),
         initializations: registry.initializations.try_clone_with(&mut crate::product_alloc::AllocationContext::new()).unwrap(),
     };
     forged.recipes.try_insert(
@@ -1697,7 +1698,7 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
             let mut recipe=AllocationContext::new();
             assert!(super::super::verify_snapshot_with_registry_allocations(&snapshot,
                 &mut AllocationContext::new(),&mut AllocationContext::new(),&mut AllocationContext::new(),
-                &mut proof,&mut recipe,&mut crate::product_alloc::AllocationContext::new(),&mut crate::product_alloc::AllocationContext::new()).unwrap().is_some());
+                &mut proof,&mut recipe,&mut crate::product_alloc::AllocationContext::new(),&mut crate::product_alloc::AllocationContext::new(),&mut AllocationContext::new()).unwrap().is_some());
             let expected_proof=proof.growth_requests();
             let expected_recipe=recipe.growth_requests();
             assert!(expected_proof>0 && expected_recipe>0);
@@ -1770,7 +1771,7 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
         let mut initialization=AllocationContext::new();
         assert!(super::super::verify_snapshot_with_registry_allocations(&snapshot,
             &mut AllocationContext::new(),&mut AllocationContext::new(),&mut AllocationContext::new(),
-            &mut proof,&mut recipe,&mut initialization,&mut AllocationContext::new()).unwrap().is_some());
+            &mut proof,&mut recipe,&mut initialization,&mut AllocationContext::new(),&mut AllocationContext::new()).unwrap().is_some());
         // Seed the fourth context through an authentic no-buffer replay,
         // independently of the exact ordinary preflight's old three counts.
         let mut epoch=AllocationContext::new();
@@ -1929,6 +1930,93 @@ fn lifecycle_admission_refusals_return_the_live_meter() {
         });
         assert!(trace.is_empty());
     }
+    // The eighth cursor must be observed on the actual nonzero live meter as
+    // well; keep the earlier independently armed proof/recipe cases intact.
+    for mode in 0..4{
+        let mut proof=AllocationContext::new();
+        let mut recipe=AllocationContext::new();
+        let mut initialization=AllocationContext::new();
+        let mut epoch=AllocationContext::new();
+        let mut manifest=AllocationContext::new();
+        // The ordinary cold preflight already reserves the complete vector
+        // in the original history domain. Use the actual no-buffer
+        // persisted reconstruction here to reach the new epoch owner.
+        let mut reconstruction=meter();
+        {
+            let mut proof_loan=reconstruction.loan_registry_allocations(&mut proof);
+            let mut recipe_loan=proof_loan.loan_recipe_allocations(&mut recipe);
+            let mut initialization_loan=recipe_loan.loan_initialization_allocations(&mut initialization);
+            let mut epoch_loan=initialization_loan.loan_epoch_allocations(&mut epoch);
+            let mut live=epoch_loan.loan_manifest_allocations(&mut manifest);
+            let rebuilt=reconstruct_persisted_history(&snapshot,&mut live).unwrap();
+            assert!(!rebuilt.epochs.is_empty());
+        }
+        let before=(proof.growth_requests(),recipe.growth_requests(),initialization.growth_requests(),epoch.growth_requests(),manifest.growth_requests());
+        assert!(before.0>0 && before.1>0 && before.2>0 && before.3>0 && before.4>0);
+        let ((),trace)=crate::product_alloc::with_arena_growths_for_test(&mut manifest,|manifest|{
+            let first=manifest.first_failure();
+            let old_failures=(proof.first_failure(),recipe.first_failure(),initialization.first_failure(),epoch.first_failure());
+            let identity=manifest as *const _;
+            let mut raw=meter();
+            {
+                let mut proof_loan=raw.loan_registry_allocations(&mut proof);
+                let mut recipe_loan=proof_loan.loan_recipe_allocations(&mut recipe);
+                let mut initialization_loan=recipe_loan.loan_initialization_allocations(&mut initialization);
+                let mut epoch_loan=initialization_loan.loan_epoch_allocations(&mut epoch);
+                let mut live=epoch_loan.loan_manifest_allocations(manifest);
+                let _observed=crate::product_alloc::bind_arena_cursor_for_test(identity,&live.manifest_allocations);
+                live.with_authenticated_reconstruction(|live|{
+                    assert!(context.begin_lifecycle_replay(target,&scenario,&wrong_graph,live).is_err());
+                    assert_eq!(crate::product_alloc::restored_arena_moves_for_test(),0);
+                    let admission=context.begin_lifecycle_replay(target,&scenario,&snapshot.decisions,live).unwrap();
+                    assert_eq!(live.registry_allocations.growth_requests(),0);
+                    assert_eq!(live.recipe_allocations.growth_requests(),0);
+                    assert_eq!(live.initialization_allocations.growth_requests(),0);
+                    assert_eq!(live.epoch_allocations.growth_requests(),0);
+                    assert_eq!(live.manifest_allocations.growth_requests(),0);
+                    let secondary=cancel();
+                    let primary;
+                    {
+                        let mut actual=admission.meter.lock().unwrap();
+                        assert_eq!((actual.registry_allocations.growth_requests(),actual.recipe_allocations.growth_requests(),actual.initialization_allocations.growth_requests(),actual.epoch_allocations.growth_requests(),actual.manifest_allocations.growth_requests()),before);
+                        assert_eq!(actual.manifest_allocations.first_failure(),first);
+                        assert_eq!((actual.registry_allocations.first_failure(),actual.recipe_allocations.first_failure(),actual.initialization_allocations.first_failure(),actual.epoch_allocations.first_failure()),old_failures);
+                        primary=actual.cancelled();
+                        actual.watch_cancellation(&secondary);
+                        match mode{
+                            0=>{let left=actual.remaining_units_for_test();actual.charge(left-1).unwrap();},
+                            1=>primary.store(true,Ordering::Relaxed),
+                            2=>secondary.store(true,Ordering::Relaxed),
+                            _=>{}
+                        }
+                    }
+                    let runtime=LocalRuntime::with_cancellation(primary.clone());
+                    let result=super::super::owned_lifecycle::replay_with_lifecycle_admission(admission,&runtime,target,&scenario,&snapshot.decisions,live);
+                    if mode==3{
+                        let evidence=result.unwrap();
+                        evidence.validate().unwrap();
+                        assert!(!evidence.trace.is_empty());
+                        assert!(evidence.errors.is_empty());
+                    }else{
+                        let expected=if mode==0{"Common factual admission: budget: cumulative proof/initialization budget exhausted"}
+                            else{"Common factual admission: budget: cancelled or cumulative elapsed budget exhausted"};
+                        assert!(matches!(result,Err(StoreError::Invalid(message)) if message==expected));
+                    }
+                    assert_eq!(crate::product_alloc::restored_arena_moves_for_test(),1);
+                    assert_eq!((live.registry_allocations.growth_requests(),live.recipe_allocations.growth_requests(),live.initialization_allocations.growth_requests(),live.epoch_allocations.growth_requests(),live.manifest_allocations.growth_requests()),before);
+                    assert_eq!(live.manifest_allocations.first_failure(),first);
+                    assert_eq!((live.registry_allocations.first_failure(),live.recipe_allocations.first_failure(),live.initialization_allocations.first_failure(),live.epoch_allocations.first_failure()),old_failures);
+                    primary.store(false,Ordering::Relaxed);secondary.store(false,Ordering::Relaxed);
+                    Ok(())
+                }).unwrap();
+            }
+            assert_eq!((proof.growth_requests(),recipe.growth_requests(),initialization.growth_requests(),epoch.growth_requests(),manifest.growth_requests()),before);
+            assert_eq!(manifest.first_failure(),first);
+            assert_eq!((proof.first_failure(),recipe.first_failure(),initialization.first_failure(),epoch.first_failure()),old_failures);
+            eprintln!("P5_MANIFEST_REPLAY mode={mode} live_before={before:?} restored=true");
+        });
+        assert!(trace.is_empty());
+    }
 }
 
 #[test]
@@ -2060,5 +2148,225 @@ impl ProjectSnapshot{
             for (a,b) in relative.iter().zip(&trace){assert_eq!((a.ordinal-marker.ordinal,a.stage,a.site,a.bytes,a.succeeded),(b.ordinal,b.stage,b.site,b.bytes,b.succeeded));}
         }
         eprintln!("P5_EPOCH_REAL_FALLBACK epochs={} allocated={trace:?} old_owner={old_owner} old_first_epoch={reached:?} canonical=true",expected.len());
+    }
+}
+
+#[test]
+fn manifest_registry_arena_preserves_paid_layouts(){
+    type Prior=BTreeMap<Digest,OwnedCompositionV2>;
+    type Loan=super::common_fact_admission::ManifestAllocationLoan<'static>;
+    let arena=ArenaManifestMap::new();
+    let prior=Prior::new();
+    assert_eq!(size_of::<ArenaManifestMap>(),size_of::<Prior>());
+    assert_eq!(std::mem::align_of::<ArenaManifestMap>(),std::mem::align_of::<Prior>());
+    let layout=(size_of::<OwnedCompositionV2>(),std::mem::align_of::<OwnedCompositionV2>(),size_of::<Option<&OwnedCompositionV2>>(),size_of::<Result<Option<OwnedCompositionV2>>>());
+    assert_eq!(size_of::<Loan>(),2*size_of::<&mut ProofMeter>());
+    assert!(size_of::<Result<Option<OwnedCompositionV2>>>()<=size_of::<Option<OwnedCompositionV2>>());
+    fn transports<I:Iterator>(_:&I)->(usize,usize,usize){
+        (size_of::<I>(),size_of::<Option<I::Item>>(),size_of::<Result<Option<I::Item>>>())
+    }
+    let slots=transports(&arena.0.iter());
+    let prior_slots=transports(&prior.iter());
+    assert!(slots.0<=prior_slots.0 && slots.1<=prior_slots.1 && slots.2<=prior_slots.2);
+    assert_eq!(size_of::<ReconstructedOwned>(),144);
+    assert_eq!(size_of::<Result<ReconstructedOwned>>(),152);
+    let capture=crate::product_runtime::capture_meter_layout_for_test::<ProofMeter>();
+    assert_eq!((capture.3,capture.4),(297,432));
+    eprintln!("P5_MANIFEST_ARENA_LAYOUT wire={layout:?} owner={} node={} iter={slots:?} old={prior_slots:?} value_result={} prior_value_result={} loan={} meter={} capture={capture:?}",
+        size_of::<ArenaManifestMap>(),ArenaManifestMap::node_bytes_for_test(),
+        size_of::<Result<Option<OwnedCompositionV2>>>(),size_of::<Option<OwnedCompositionV2>>(),size_of::<Loan>(),size_of::<ProofMeter>());
+
+    use crate::product_alloc::{AllocationContext,FallibleArenaMap};
+    // N(h)=1+N(h-1)+N(h-2), leaf height1; derive the maximum
+    // possible path for each actual inventory. Each visited AVL node does
+    // one exact Digest comparison and at most one child edge. Conservatively
+    // count 32 noncomparison operations/node (including index/Option/return),
+    // more than the native logical traversal here, plus a 32-unit entry.
+    let digest=|n:usize|Digest::try_from(format!("{n:064x}")).unwrap();
+    for len in [0usize,1,10,11,70,71,430,431,512,513]{
+        let (mut h,mut prior,mut min)=(0usize,0usize,1usize);
+        while min<=len{h+=1;let next=1+prior+min;prior=min;min=next;}
+        assert!(h<=12);
+        let mut peak_open=0;
+        let mut peak_next=0;
+        for order in 0..4{
+            let mut indexes:Vec<_>=(0..len).collect();
+            if order==1{indexes.reverse();}
+            if order==2{indexes.sort_by_key(|n|if n%2==0{*n/2}else{len-*n/2});}
+            if order==3{
+                let mut state=1234567u64;
+                for i in (1..len).rev(){state=state.wrapping_mul(6364136223846793005).wrapping_add(1);indexes.swap(i,(state as usize)%(i+1));}
+            }
+            let mut arena=FallibleArenaMap::new();
+            let mut oracle=BTreeMap::new();
+            let mut cx=AllocationContext::new();
+            for i in indexes{
+                let key=digest(i*2);
+                assert_eq!(arena.try_insert(key.clone(),i,&mut cx).unwrap(),oracle.insert(key,i));
+            }
+            assert_eq!(arena.iter().collect::<Vec<_>>(),oracle.iter().collect::<Vec<_>>());
+            assert_eq!(arena.values().collect::<Vec<_>>(),oracle.values().collect::<Vec<_>>());
+            let (mut entries,open_edges)=arena.observed_iter_for_test();
+            peak_open=peak_open.max(open_edges);
+            assert!(open_edges<=h);
+            assert!(64+16*open_edges<=320);
+            let mut old=oracle.iter();
+            loop{
+                let (entry,edges)=entries.observed_next_for_test();
+                peak_next=peak_next.max(edges);
+                assert_eq!(entry,old.next());
+                assert!(edges<=h);
+                assert!(64+16*edges<=384);
+                if entry.is_none(){break;}
+            }
+            let (end,edges)=entries.observed_next_for_test();
+            assert!(end.is_none() && edges==0);
+            for query in 0..=len*2+1{
+                let key=digest(query);
+                let (actual,visited)=arena.observed_lookup_for_test(&key);
+                assert_eq!(actual,oracle.get_key_value(&key));
+                assert_eq!(arena.get(&key),oracle.get(&key));
+                assert_eq!(arena.contains_key(&key),oracle.contains_key(&key));
+                assert!(visited<=h);
+                assert!(32+visited as u64*(133+32)<=HISTORICAL_TRANSITION_LOOKUP_NATIVE_PAYMENT);
+                if let Some((stored,_))=actual{
+                    assert!(std::ptr::eq(stored,arena.iter().find(|(k,_)|*k==&key).unwrap().0));
+                }
+            }
+            if len>0{
+                let key=digest(0);
+                let before=arena.get_key_value(&key).unwrap().0.as_str().as_ptr();
+                let growths=cx.growth_requests();
+                assert_eq!(arena.try_insert(key.clone(),len,&mut cx).unwrap(),oracle.insert(key.clone(),len));
+                assert_eq!(arena.get_key_value(&key).unwrap().0.as_str().as_ptr(),before);
+                assert_eq!(cx.growth_requests(),growths);
+                assert_eq!(arena.iter().collect::<Vec<_>>(),oracle.iter().collect::<Vec<_>>());
+            }
+        }
+        // Each entry traversal follows a single monotone root path: open
+        // descends left; next follows right then left or ascends parent links.
+        // Per edge <=16 logical operations conservatively cover link Option
+        // tag, branch, index decode/bounds, node projection, child test,
+        // next-link read and assignment/loop. Entry/open fixed work <=64
+        // covers root/empty check, pointer/slice and result/remaining state,
+        // initial/final optional-link checks and return; maximum 12 edges
+        // therefore <=256, below old min open320 and next384 control floors.
+        assert!(64+16*h<=320 && 64+16*h<=384);
+        eprintln!("P5_MANIFEST_ARENA_NATIVE_BOUND len={len} height_bound={h} lookup_envelope={} prior={HISTORICAL_TRANSITION_LOOKUP_NATIVE_PAYMENT} open_edges={peak_open} next_edges={peak_next} iter_envelope={} open_floor=320 next_floor=384",32+h as u64*(133+32),64+16*h);
+    }
+}
+
+impl ProjectSnapshot{
+    pub(crate) fn assert_manifest_registry_canonical_for_test(&self){
+        let state=self.owned_scope().unwrap();
+        let registry=reconstruct(self,&mut meter()).unwrap();
+        let mut expected=BTreeMap::new();
+        for receipt in &state.adoptions{
+            let manifest=&state.compositions[&receipt.composition];
+            assert!(expected.insert(&manifest.output,manifest).is_none());
+        }
+        for receipt in state.rehearsals.values(){
+            assert!(expected.insert(&receipt.manifest.output,&receipt.manifest).is_none());
+        }
+        let expected_bytes=canonical_bytes(&expected).unwrap();
+        assert_eq!(canonical_bytes(&registry.manifests).unwrap(),expected_bytes);
+        assert_eq!(registry.manifests.0.len(),expected.len());
+        let (mut entries,open_edges)=registry.manifests.0.observed_iter_for_test();
+        assert!(open_edges<=12 && expected.len()<=2*MAX_ITEMS);
+        let mut peak=0;
+        for (key,wire) in expected{
+            let (entry,edges)=entries.observed_next_for_test();
+            peak=peak.max(edges);
+            assert!(edges<=12 && 64+16*edges<=384);
+            let (actual_key,actual)=entry.unwrap();
+            assert_eq!(key,actual_key);
+            assert_eq!(wire,actual);
+            assert_eq!(wire.identity().unwrap(),actual.identity().unwrap());
+            assert_eq!(actual.output,*key);
+            assert!(registry.recipes.contains_key(key));
+            assert!(registry.initializations.contains_key(key));
+            assert!(registry.manifests.contains_key(key));
+        }
+        assert!(entries.next().is_none());
+        eprintln!("P5_MANIFEST_CANONICAL entries={} bytes={} open_edges={open_edges} next_edges={peak} exact=true",registry.manifests.0.len(),expected_bytes.len());
+    }
+
+    pub(crate) fn assert_manifest_registry_closed_owners_for_test(&self){
+        use crate::product_alloc::{AllocationContext,AllocationFailureKind,observe_writer_growths_for_test};
+        self.assert_manifest_registry_canonical_for_test();
+        let state=self.owned_scope().unwrap();
+        let newest=&state.compositions[&state.adoptions.last().unwrap().composition];
+        assert!(!newest.correspondences.is_empty(),"actual persisted evolution/withdrawal correspondence");
+        let edits=newest.correspondences.iter().flat_map(|c|c.sources.edits.iter()).collect::<Vec<_>>();
+        assert!(!edits.is_empty(),"actual implementation correspondence source edits");
+        let endpoints=edits.iter().flat_map(|e|[&e.before,&e.after]).collect::<Vec<_>>();
+        let counts=(endpoints.iter().filter(|e|!e.list_path.is_empty()).count(),
+            endpoints.iter().filter(|e|!e.kinds.is_empty()).count(),
+            endpoints.iter().filter(|e|e.previous.is_some()).count(),
+            endpoints.iter().filter(|e|e.next.is_some()).count(),
+            endpoints.iter().filter(|e|e.root.is_some()).count());
+        eprintln!("P5_MANIFEST_ACTUAL_SHAPE transition={:?} correspondences={} edits={} endpoints={} path_kinds_previous_next_root={counts:?} basis_active_legacy=true",
+            newest.transition,newest.correspondences.len(),edits.len(),endpoints.len());
+        let registry=reconstruct(self,&mut meter()).unwrap();
+        let wire_bytes=canonical_bytes(newest).unwrap();
+        let mut cx=AllocationContext::new();
+        let (copy,trace)=observe_writer_growths_for_test(&mut cx,|cx|newest.clone_for_owned_writer(cx));
+        let copy=copy.unwrap();
+        assert_eq!(trace.len(),cx.growth_requests());
+        assert_eq!(copy,*newest);
+        assert_eq!(copy.identity().unwrap(),newest.identity().unwrap());
+        assert_eq!(canonical_bytes(&copy).unwrap(),wire_bytes);
+        fn exhaust<T:serde::Serialize>(
+            trace:&[(crate::product_alloc::AllocationSite,usize)],
+            expected:&[u8],mut run:impl FnMut(&mut AllocationContext)->Result<T>,
+        ){
+            assert!(!trace.is_empty());
+            for (i,(site,bytes)) in trace.iter().enumerate(){
+                let ordinal=i+1;
+                let mut cx=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(ordinal).unwrap(),false);
+                let (result,actual)=observe_writer_growths_for_test(&mut cx,|cx|run(cx));
+                let failure=match result.err().expect("actual direct owner refused"){
+                    StoreError::PointerCodec(crate::product_store::PointerCodecFailure::Allocation(failure))=>failure,
+                    other=>panic!("wrong actual owner failure: {other:?}"),
+                };
+                assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,*site,Some(*bytes)));
+                assert_eq!(cx.first_failure(),Some(failure));
+                assert_eq!(cx.growth_requests(),ordinal);
+                assert_eq!(&actual[..],&trace[..ordinal]);
+                let (retry,actual)=observe_writer_growths_for_test(&mut cx,|cx|run(cx));
+                assert_eq!(actual,trace);
+                assert_eq!(canonical_bytes(&retry.unwrap()).unwrap(),expected);
+                assert_eq!(cx.growth_requests(),ordinal+trace.len());
+                assert_eq!(cx.first_failure(),Some(failure));
+            }
+            for ordinal in [1,trace.len()]{
+                let mut sticky=AllocationContext::fail_nth_growth(std::num::NonZeroUsize::new(ordinal).unwrap(),true);
+                assert!(run(&mut sticky).is_err());
+                let failure=sticky.first_failure().unwrap();
+                let (site,bytes)=trace[ordinal-1];
+                assert_eq!((failure.kind,failure.site,failure.requested_bytes),(AllocationFailureKind::Injected,site,Some(bytes)));
+                assert_eq!(sticky.growth_requests(),ordinal);
+                assert!(run(&mut sticky).is_err());
+                assert_eq!(sticky.first_failure(),Some(failure));
+                assert_eq!(canonical_bytes(&run(&mut AllocationContext::new()).unwrap()).unwrap(),expected);
+            }
+        }
+
+        exhaust(&trace,&wire_bytes,|cx|newest.clone_for_owned_writer(cx));
+        assert_eq!(canonical_bytes(newest).unwrap(),wire_bytes);
+        let mut cx=AllocationContext::new();
+        let (copy2,cloned_trace)=observe_writer_growths_for_test(&mut cx,|cx|copy.clone_for_owned_writer(cx));
+        assert_eq!(copy2.unwrap(),copy);
+        assert_eq!(cloned_trace.len(),cx.growth_requests());
+        exhaust(&cloned_trace,&wire_bytes,|cx|copy.clone_for_owned_writer(cx));
+        assert_eq!(canonical_bytes(&copy).unwrap(),wire_bytes);
+        let map_bytes=canonical_bytes(&registry.manifests).unwrap();
+        let mut cx=AllocationContext::new();
+        let (new_map,map_trace)=observe_writer_growths_for_test(&mut cx,|cx|registry.manifests.try_clone_with(cx));
+        assert_eq!(canonical_bytes(&new_map.unwrap()).unwrap(),map_bytes);
+        assert_eq!(map_trace.len(),cx.growth_requests());
+        exhaust(&map_trace,&map_bytes,|cx|registry.manifests.try_clone_with(cx));
+        assert_eq!(canonical_bytes(&registry.manifests).unwrap(),map_bytes);
+        eprintln!("P5_MANIFEST_DIRECT_EXHAUST direct={}/{} clone={}/{} map={}/{} sticky=6 exact=true",trace.len(),trace.len(),cloned_trace.len(),cloned_trace.len(),map_trace.len(),map_trace.len());
     }
 }

@@ -177,7 +177,7 @@ pub(super) fn verify_snapshot_with_heterogeneous_allocations<'a>(
     heterogeneous_allocations: &mut crate::product_alloc::AllocationContext,
 ) -> Result<Option<ValidatedOwnedArchive<'a>>> {
     verify_snapshot_with_registry_allocations(snapshot, allocations, owner_allocations,
-        heterogeneous_allocations, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new())
+        heterogeneous_allocations, &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new(), &mut crate::product_alloc::AllocationContext::new())
 }
 
 pub(super) fn verify_snapshot_with_registry_allocations<'a>(
@@ -189,6 +189,7 @@ pub(super) fn verify_snapshot_with_registry_allocations<'a>(
     recipe_allocations: &mut crate::product_alloc::AllocationContext,
     initialization_allocations: &mut crate::product_alloc::AllocationContext,
     epoch_allocations: &mut crate::product_alloc::AllocationContext,
+    manifest_allocations: &mut crate::product_alloc::AllocationContext,
 ) -> Result<Option<ValidatedOwnedArchive<'a>>> {
     match snapshot.current_scope()? {
         family::CurrentScope::ScalarV1(_) => {
@@ -211,6 +212,7 @@ pub(super) fn verify_snapshot_with_registry_allocations<'a>(
             std::mem::swap(&mut meter.recipe_allocations, recipe_allocations);
             std::mem::swap(&mut meter.initialization_allocations, initialization_allocations);
             std::mem::swap(&mut meter.epoch_allocations, epoch_allocations);
+            std::mem::swap(&mut meter.manifest_allocations, manifest_allocations);
             #[cfg(test)]
             let _arena_cursor = crate::product_alloc::bind_arena_cursor_for_test(registry_allocations as *const _,&meter.registry_allocations);
             #[cfg(test)]
@@ -219,7 +221,10 @@ pub(super) fn verify_snapshot_with_registry_allocations<'a>(
             let _initialization_cursor = crate::product_alloc::bind_arena_cursor_for_test(initialization_allocations as *const _,&meter.initialization_allocations);
             #[cfg(test)]
             let _epoch_cursor = crate::product_alloc::bind_arena_cursor_for_test(epoch_allocations as *const _,&meter.epoch_allocations);
+            #[cfg(test)]
+            let _manifest_cursor = crate::product_alloc::bind_arena_cursor_for_test(manifest_allocations as *const _,&meter.manifest_allocations);
             let reconstructed = owned_persist::reconstruct_persisted_history(snapshot, &mut meter);
+            std::mem::swap(&mut meter.manifest_allocations, manifest_allocations);
             std::mem::swap(&mut meter.epoch_allocations, epoch_allocations);
             std::mem::swap(&mut meter.initialization_allocations, initialization_allocations);
             std::mem::swap(&mut meter.recipe_allocations, recipe_allocations);
@@ -245,6 +250,11 @@ pub(crate) fn registry_recipe_node_bytes_for_test()->usize{
 pub(crate) fn registry_initialization_node_bytes_for_test()->usize{
     owned_persist::ArenaInitializationMap::node_bytes_for_test()
 }
+#[cfg(test)]
+pub(crate) fn registry_manifest_node_bytes_for_test()->usize{
+    owned_persist::ArenaManifestMap::node_bytes_for_test()
+}
+
 
 #[cfg(test)]
 pub(crate) fn with_program_append_oracle_for_test<T>(body: impl FnOnce() -> T) -> T {
@@ -1301,6 +1311,7 @@ pub(super) fn verify_transition_after_apply(
     recipe_allocations: &mut crate::product_alloc::AllocationContext,
     initialization_allocations: &mut crate::product_alloc::AllocationContext,
     epoch_allocations: &mut crate::product_alloc::AllocationContext,
+    manifest_allocations: &mut crate::product_alloc::AllocationContext,
 ) -> Result<Option<ValidatedOwnedRegistry>> {
     if !matches!(&before.scope, ScopeEnvelope::OwnedV2(_)) {
         verify_transition(before, after)?;
@@ -1321,7 +1332,10 @@ pub(super) fn verify_transition_after_apply(
     let mut initialization_loan=recipe_loan.loan_initialization_allocations(initialization_allocations);
     #[cfg(test)]
     let external_epoch_cursor=epoch_allocations as *const _;
-    let mut meter=initialization_loan.loan_epoch_allocations(epoch_allocations);
+    let mut epoch_loan=initialization_loan.loan_epoch_allocations(epoch_allocations);
+    #[cfg(test)]
+    let external_manifest_cursor=manifest_allocations as *const _;
+    let mut meter=epoch_loan.loan_manifest_allocations(manifest_allocations);
     #[cfg(test)]
     let _arena_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_registry_cursor,&meter.registry_allocations);
     #[cfg(test)]
@@ -1330,6 +1344,8 @@ pub(super) fn verify_transition_after_apply(
     let _initialization_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_initialization_cursor,&meter.initialization_allocations);
     #[cfg(test)]
     let _epoch_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_epoch_cursor,&meter.epoch_allocations);
+    #[cfg(test)]
+    let _manifest_cursor = crate::product_alloc::bind_arena_cursor_for_test(external_manifest_cursor,&meter.manifest_allocations);
     let Some(evidence) = owned_replay::AppliedTransitionEvidence::new(
         before, after, operation, step, request, &mut meter,
     )? else {
