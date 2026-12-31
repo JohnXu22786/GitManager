@@ -28,6 +28,7 @@ impl PartialEq for PreparedOwnedScopedChangeV2 {
             && self.execution.target == other.execution.target
             && self.execution.initialized == other.execution.initialized
             && self.execution.proof.snapshot == other.execution.proof.snapshot
+            && self.execution.proof.baseline == other.execution.proof.baseline
             && self.execution.proof.candidate == other.execution.proof.candidate
             && self.execution.proof.report == other.execution.proof.report
             && self.execution.metadata == other.execution.metadata
@@ -40,6 +41,22 @@ impl Eq for PreparedOwnedScopedChangeV2 {}
 impl PreparedOwnedScopedChangeV2 {
     pub fn target(&self) -> &CapturedProgram {
         &self.execution.target
+    }
+    #[cfg(test)]
+    pub(crate) fn writer_compatibility_for_test(&self) -> &CompatibilityReport {
+        &self.compatibility
+    }
+    #[cfg(test)]
+    pub(crate) fn writer_manifest_for_test(&self) -> &OwnedCompositionV2 {
+        &self.manifest
+    }
+    #[cfg(test)]
+    pub(crate) fn writer_layer_for_test(&self) -> &OwnedLayerV2 {
+        &self.layer
+    }
+    #[cfg(test)]
+    pub(crate) fn writer_initialization_for_test(&self) -> &OwnedInitializationV2 {
+        &self.initialization
     }
     pub fn initialized(&self) -> &DataSnapshot {
         &self.execution.initialized
@@ -110,6 +127,7 @@ impl PreparedOwnedScopedChangeV2 {
         graph: &DecisionGraph,
         ids: &[Id],
         plan: &AdoptionPlan,
+        mut writer_allocations: Option<&mut crate::product_alloc::AllocationContext>,
     ) -> Result<OwnedRehearsalV2> {
         let mut witnesses = BTreeMap::new();
         for id in ids {
@@ -146,12 +164,27 @@ impl PreparedOwnedScopedChangeV2 {
         }
         Ok(OwnedRehearsalV2 {
             version: OWNED_SCOPE_VERSION,
-            manifest: self.manifest.clone(),
+            manifest: match writer_allocations.as_deref_mut() {
+                Some(cx) => self.manifest.clone_for_owned_writer(cx)?,
+                None => self.manifest.clone(),
+            },
             seed: self.initialized().identity()?,
-            layer: Some(self.layer.clone()),
-            initialization: Some(self.initialization.clone()),
-            compatibility: self.compatibility.clone(),
-            recorded_by: plan.id.clone(),
+            layer: Some(match writer_allocations.as_deref_mut() {
+                Some(cx) => self.layer.clone_for_owned_writer(cx)?,
+                None => self.layer.clone(),
+            }),
+            initialization: Some(match writer_allocations.as_deref_mut() {
+                Some(cx) => self.initialization.clone_for_owned_writer(cx)?,
+                None => self.initialization.clone(),
+            }),
+            compatibility: match writer_allocations.as_deref_mut() {
+                Some(cx) => owned_wire::clone_compatibility_for_owned_writer(&self.compatibility, cx)?,
+                None => self.compatibility.clone(),
+            },
+            recorded_by: match writer_allocations {
+                Some(cx) => crate::product_alloc::try_copy_str(&plan.id, cx, crate::product_alloc::AllocationSite::String)?,
+                None => plan.id.clone(),
+            },
             recorded_revision: self.initialization.adoption_revision,
             witnesses,
         })
@@ -171,7 +204,7 @@ impl PreparedOwnedScopedChangeV2 {
                 &(
                     plan,
                     graph,
-                    owned_wire::recording_request(&self.rehearsal(graph, ids, plan)?, &[])?,
+                    owned_wire::recording_request(&self.rehearsal(graph, ids, plan, None)?, &[])?,
                 ),
             ),
         }
@@ -187,21 +220,9 @@ pub(crate) fn prepare_owned(
     cancelled: Arc<AtomicBool>,
 ) -> Result<PreparedOwnedScopedChangeV2> {
     let mut meter = ProofMeter::new(budget, cancelled.clone())?;
-    let proof = common_fact_admission::derive_for_decision(
-        current, candidate, request, accepted, &mut meter,
+    let (layer, manifest, initialization, execution, compatibility) = owned_preview::initial_owned_recipe(
+        current, candidate, request, accepted, operation, &mut meter,
     )?;
-    let preview = owned_preview::build(proof, &mut meter)?;
-    let (layer, manifest, initialization, execution) =
-        owned_persist::recipe(&preview, operation, &mut meter)?;
-    let compatibility = LocalRuntime::with_cancellation(cancelled.clone()).compatibility_at(
-        &execution.target,
-        &execution.initialized,
-        current.clock_day,
-    )?;
-    if compatibility.state != CompatibilityState::Compatible {
-        return Err(StoreError::Incompatible(compatibility));
-    }
-    meter.charge(1)?;
     Ok(PreparedOwnedScopedChangeV2 {
         execution: Arc::new(execution),
         layer,
@@ -243,9 +264,10 @@ impl ProductStore {
         // The raw basis intentionally lacks required protected cells. Preserve
         // that honest report; only the privately regenerated initializer can
         // establish compatible execution, never an ordinary schema merge.
-        if runtime.compatibility_at(target, &current.data, current.clock_day)? != plan.compatibility
-            || runtime.compatibility_at(target, prepared.initialized(), current.clock_day)?
-                != prepared.compatibility
+        let raw_compatibility = runtime.compatibility_at(target, &current.data, current.clock_day)?;
+        let initialized_compatibility = runtime.compatibility_at(target, prepared.initialized(), current.clock_day)?;
+        if raw_compatibility != plan.compatibility
+            || initialized_compatibility != prepared.compatibility
             || prepared.compatibility.state != CompatibilityState::Compatible
         {
             return Err(refuse(
@@ -291,6 +313,8 @@ impl ProductStore {
         decisions: &DecisionGraph,
         verify: F,
         verify_retry: V,
+        runtime_cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        writer_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<FaultPoint>,
     ) -> Result<ProjectSnapshot>
     where
@@ -303,6 +327,16 @@ impl ProductStore {
         ) -> Result<()>,
         V: FnOnce(&ProjectSnapshot) -> Result<()>,
     {
+        let poll = || -> Result<()> {
+            use std::sync::atomic::Ordering;
+            if prepared.cancelled.load(Ordering::Relaxed)
+                || runtime_cancelled.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                return Err(StoreError::Runtime(AdapterError::Cancelled));
+            }
+            Ok(())
+        };
+        poll()?;
         let _lock = self.root.lock()?;
         let current = self.load()?;
         let request = prepared.request(mode, &adoption.plan, decisions)?;
@@ -370,16 +404,33 @@ impl ProductStore {
         }
         self.check_owned_plan(&current, &adoption.plan, target, &fresh, mode)?;
         decisions.validate()?;
-        let mut next = current.clone();
+        let (candidate_data, candidate_active) = match mode {
+            OwnedChoiceMode::Activate => (fresh.initialized(), &fresh.manifest.output),
+            OwnedChoiceMode::Record(_) => (&current.data, &current.active_revision),
+        };
+        let mut next = current.clone_for_owned_writer(
+            candidate_data, candidate_active, decisions, writer_allocations)?;
+        #[cfg(test)]
+        let final_owner = super::WriterFinalOwnerTest::capture(&current, &next, match mode {
+            OwnedChoiceMode::Activate => "choice_activate",
+            OwnedChoiceMode::Record(_) => "choice_record",
+        });
         retain(&mut next, &fresh.execution.proof.candidate)?;
         retain(&mut next, fresh.target())?;
-        let mut state = match &current.scope {
-            ScopeEnvelope::ScalarV1(s) if *s == ScopeState::default() => {
+        #[cfg(test)]
+        let owner_move = super::ScopeCandidateOwnerMoveTest::capture(&next.scope, match mode {
+            OwnedChoiceMode::Activate => "choice_activate",
+            OwnedChoiceMode::Record(_) => "choice_record",
+        });
+        // The candidate already owns its independent copied scope. Its
+        // temporary empty replacement is unpublished and has no heap owners.
+        let mut state = match std::mem::replace(&mut next.scope,
+            ScopeEnvelope::OwnedV2(OwnedScopeStateV2::default())) {
+            ScopeEnvelope::ScalarV1(s) if s == ScopeState::default() => {
                 OwnedScopeStateV2::default()
             }
-            ScopeEnvelope::OwnedV2(s) if s.layers.is_empty() && !s.rehearsals.is_empty() => {
-                s.clone()
-            }
+            ScopeEnvelope::OwnedV2(s) if s.layers.len() < MAX_LAYERS
+                && (s.layers.is_empty() || !s.compositions.is_empty()) => s,
             _ => return Err(refuse("owned adoption", "first committed lineage required")),
         };
         next.revision = current
@@ -390,38 +441,47 @@ impl ProductStore {
             OwnedChoiceMode::Activate => {
                 state
                     .layers
-                    .insert(fresh.layer.identity()?, fresh.layer.clone());
+                    .insert(fresh.layer.identity()?, fresh.layer.clone_for_owned_writer(writer_allocations)?);
                 state
                     .compositions
-                    .insert(fresh.manifest.identity()?, fresh.manifest.clone());
-                state.initializations.push(fresh.initialization.clone());
-                state.adoptions.push(OwnedAdoptionV2 {
+                    .insert(fresh.manifest.identity()?, fresh.manifest.clone_for_owned_writer(writer_allocations)?);
+                let initialization = fresh.initialization.clone_for_owned_writer(writer_allocations)?;
+                crate::product_alloc::try_push(&mut state.initializations, initialization, writer_allocations,
+                    crate::product_alloc::AllocationSite::Vector)?;
+                let mut accepted = Vec::new();
+                for decision in decisions.decisions.iter().filter(|d| {
+                    d.status == DecisionStatus::Active
+                        && !current.decisions.decisions.iter().any(|old| old.id == d.id)
+                }) {
+                    let id = crate::product_alloc::try_copy_str(&decision.id, writer_allocations,
+                        crate::product_alloc::AllocationSite::String)?;
+                    crate::product_alloc::try_push(&mut accepted, id, writer_allocations,
+                        crate::product_alloc::AllocationSite::Vector)?;
+                }
+                let receipt = OwnedAdoptionV2 {
                     version: OWNED_SCOPE_VERSION,
-                    decisions: decisions
-                        .decisions
-                        .iter()
-                        .filter(|d| {
-                            d.status == DecisionStatus::Active
-                                && !current.decisions.decisions.iter().any(|old| old.id == d.id)
-                        })
-                        .map(|d| d.id.clone())
-                        .collect(),
+                    decisions: accepted,
                     plan: adoption.plan.identity()?,
                     composition: fresh.manifest.identity()?,
                     initialization: Some(fresh.initialization.identity()?),
-                    initialized_compatibility: fresh.compatibility.clone(),
+                    initialized_compatibility: owned_wire::clone_compatibility_for_owned_writer(
+                        &fresh.compatibility, writer_allocations)?,
                     revision: next.revision,
-                });
-                next.data = fresh.initialized().clone();
-                next.active_revision = fresh.manifest.output.clone();
+                };
+                crate::product_alloc::try_push(&mut state.adoptions, receipt, writer_allocations,
+                    crate::product_alloc::AllocationSite::Vector)?;
             }
             OwnedChoiceMode::Record(ids) => {
-                let rehearsal = fresh.rehearsal(decisions, ids, &adoption.plan)?;
+                let rehearsal = fresh.rehearsal(decisions, ids, &adoption.plan, Some(writer_allocations))?;
                 state.rehearsals.insert(rehearsal.identity()?, rehearsal);
             }
         }
         next.scope = ScopeEnvelope::OwnedV2(state);
-        next.decisions = decisions.clone();
+        #[cfg(test)]
+        super::ScopeCandidateOwnerMoveTest::verify(owner_move, &next.scope);
+        #[cfg(test)]
+        super::WriterFinalOwnerTest::verify(final_owner, &current, &next,
+            candidate_data, candidate_active, decisions);
         next.adoptions.push(AdoptionReceipt {
             plan: adoption.plan.clone(),
             previous: current.active_revision.clone(),
@@ -434,6 +494,7 @@ impl ProductStore {
                 operation: adoption.plan.id.clone(),
                 request,
                 revision: next.revision,
+                trace_digest: None,
             },
         );
         verify(&current, target, decisions, &adoption.plan, &next)?;
@@ -447,6 +508,7 @@ impl ProductStore {
             RuntimeLimits::default(),
             &next.artifacts,
         )?;
+        poll()?;
         self.save(
             &next,
             true,

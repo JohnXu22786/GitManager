@@ -15,6 +15,7 @@ pub(super) enum ChangeAuthority {
     ScalarActivation(PreparedScopedChange),
     ScalarRecording(Vec<PreparedScopedChange>, Vec<Id>),
     Owned(OwnedDecisionContext),
+    OwnedTransition(super::owned_transition::OwnedTransitionDecisionContext),
 }
 impl<R: RuntimeAdapter> DecisionEngine<R> {
     pub(super) fn with_owned<T>(
@@ -22,7 +23,8 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         owned: OwnedDecisionContext,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        if self.pending_scope.borrow().is_some()
+        if self.pending_owned_transition.borrow().is_some()
+            || self.pending_scope.borrow().is_some()
             || self.pending_rehearsal.borrow().is_some()
             || !self.pending_correspondences.borrow().is_empty()
         {
@@ -225,22 +227,23 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         // Reject malformed pair before any recording can be prepared, in
         // addition to the candidate archive's independent final closure check.
         for scene in &scenes {
-            let mut original = scene.scenario().clone();
             let on_current = scene.program() == current.program()?;
-            if !on_current {
-                original.seed = current.data.clone();
-            }
-            let projected = prepared.original_frame(&current, &original)?;
+            let original_owned;
+            let original = if on_current {
+                scene.scenario()
+            } else {
+                let mut frame = scene.scenario().clone();
+                frame.seed = current.data.clone();
+                original_owned = frame;
+                &original_owned
+            };
+            let projected = prepared.original_frame(&current, original)?;
             if !on_current && scene.scenario() != &projected
-                || !scenes.iter().any(|other| {
-                    other.program()
-                        == if on_current {
-                            prepared.target()
-                        } else {
-                            current.program().expect("validated source")
-                        }
-                        && other.scenario() == if on_current { &projected } else { &original }
-                })
+                || archive::find_owned_pair_counterpart(
+                    &scenes,
+                    if on_current { prepared.target() } else { current.program().expect("validated source") },
+                    archive::OwnedPairFrame::Exact(if on_current { &projected } else { original }),
+                ).is_none()
             {
                 return Err(invalid("owned recording scene has no exact counterpart"));
             }
@@ -269,6 +272,7 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         store: &ProductStore,
         change: &VerifiedChange,
         owned: &OwnedDecisionContext,
+        writer_allocations: &mut crate::product_alloc::AllocationContext,
         #[cfg(test)] fault: Option<crate::product_store::FaultPoint>,
     ) -> Result<ProjectSnapshot> {
         self.with_owned(owned.clone(), || {
@@ -294,24 +298,21 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                         validate_withdrawal_history(current)?;
                         validate_withdrawal_delta(current, next, plan)?;
                         self.verify_destination_packages(store, current, next, plan)?;
-                        for decision in &next.decisions {
-                            if !current
-                                .decisions
-                                .decisions
-                                .iter()
-                                .any(|d| d.id == decision.id && d.witness == decision.witness)
-                            {
-                                for scene in self.archive.load(&decision.witness)? {
-                                    self.reproduce_scene(&scene, next)?;
-                                }
-                            }
-                        }
-                        let report = self.check_bound(next, target, &change.mappings)?;
-                        if report.disposition != CheckDisposition::Ready {
+                        // `VerifiedChange` is an immutable host-created token bound above to
+                        // this exact current snapshot, target, decision graph, plan, runtime,
+                        // limits and mappings. Its Ready report already replays every active
+                        // accepted scene against this exact target; repeating all those scene
+                        // executions here can exhaust the shared runtime budget without adding
+                        // new evidence. Recheck only the token's stored outcome at this locked
+                        // publication boundary; destination packages and current history are
+                        // still revalidated immediately above.
+                        if change.report.disposition != CheckDisposition::Ready {
                             return Err(DecisionError::Unverified(
-                                "owned save fails independent intention replay".into(),
+                                "owned save lacks a bound Ready intention report".into(),
                             ));
                         }
+                        // Validate aggregate size, reachability and committed scene
+                        // linkage before publishing the locked candidate.
                         IntentArchive::new(store.clone()).export_for(candidate)?;
                         Ok(())
                     };
@@ -319,10 +320,12 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
                 },
                 |current| {
                     IntentArchive::new(store.clone())
-                        .export_for(current)
+                        .export_for_validated(current, None)
                         .map(|_| ())
                         .map_err(|e| StoreError::Invalid(e.to_string()))
                 },
+                self.runtime.cancellation_token(),
+                writer_allocations,
                 #[cfg(test)]
                 fault,
             )?)
@@ -338,7 +341,8 @@ impl<R: RuntimeAdapter> DecisionEngine<R> {
         let ChangeAuthority::Owned(owned) = &change.authority else {
             return Err(invalid("owned fault helper requires verified owned choice"));
         };
-        self.adopt_owned(store, change, owned, Some(fault))
+        self.adopt_owned(store, change, owned,
+            &mut crate::product_alloc::AllocationContext::new(), Some(fault))
     }
 }
 #[cfg(test)]

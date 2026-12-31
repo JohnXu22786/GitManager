@@ -103,6 +103,28 @@ pub fn action(
         ensures: vec![],
     }
 }
+/// Same root display column on both sources, added before either source
+/// is captured for the retained-initialization ownership fixture.
+pub fn rich_initialization_pair(a:CapturedProgram,b:CapturedProgram)->(CapturedProgram,CapturedProgram){
+    let (mut a,mut b)=(a.program,b.program);
+    for app in [&mut a,&mut b]{
+        let view=app.views.iter_mut().find(|view|view.id=="jobs").unwrap();
+        let ViewKind::List{entity,columns,..}=&mut view.kind else{panic!("root jobs list")};
+        assert_eq!(entity,"job");
+        columns.push(Column{
+            id:"retained_ref_list".into(),label:"Retained reference list".into(),
+            value:Expr::Map{
+                items:Box::new(Expr::Literal{value_type:Type::list(Type::Text),value:DataValue::List{
+                    item_type:Type::Text,items:vec![DataValue::Text{value:"one".into()}],
+                }}),
+                binding:"copy_marker".into(),
+                value:Box::new(query("job","inner",eq(var("inner"),var("row")))),
+            },
+        });
+    }
+    (capture(&a),capture(&b))
+}
+
 pub fn capture(app: &AppDefinition) -> CapturedProgram {
     CapturedProgram::capture(
         &serde_json::to_vec(app).unwrap(),

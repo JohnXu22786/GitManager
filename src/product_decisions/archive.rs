@@ -26,12 +26,91 @@ pub struct IntentArchive {
     store: ProductStore,
 }
 impl IntentArchive {
-    pub(crate) fn retained_scene(
+    pub(super) fn retained_archive<'a>(
         &self,
         current: &ProjectSnapshot,
         decision: &ScopedDecision,
-        scene: &AcceptedScene,
-    ) -> Result<RetainedScene> {
+        scenes: &'a [AcceptedScene],
+    ) -> Result<RetainedArchive<'a>> {
+        if self.snapshot()? != *current {
+            return Err(invalid("retained scene snapshot changed"));
+        }
+        if !current.decisions.decisions.contains(decision) {
+            return Err(invalid("retained scene decision changed"));
+        }
+        let bytes = self.store.read_extension(&decision.witness)?;
+        let Content::Scenes { scenes: archived } = decode(&bytes, &decision.witness)? else {
+            return Err(invalid("expected accepted scenes, found another object"));
+        };
+        if archived != scenes {
+            return Err(invalid("retained scenes differ from their exact witness package"));
+        }
+        for scene in &archived {
+            scene.validate()?;
+        }
+        validate_scene_bindings(decision, &archived)?;
+        if archived
+            .iter()
+            .map(|scene| scene.scenario.identity())
+            .collect::<std::result::Result<Vec<_>, _>>()?
+            != decision.scenarios
+            || archived.iter().any(|scene| {
+                scene.program.binding.project_id != current.data.project_id
+                    || scene.scenario.seed.project_id != current.data.project_id
+            })
+        {
+            return Err(invalid("accepted scenes differ from their exact stored intention"));
+        }
+        validate_rehearsal_scenes(&self.store.load()?, &decision.witness, &archived)?;
+        if self.snapshot()? != *current {
+            return Err(invalid("retained scene snapshot changed"));
+        }
+        Ok(RetainedArchive {
+            witness: decision.witness.clone(),
+            bytes,
+            decision: decision.clone(),
+            scenes,
+        })
+    }
+
+    pub(crate) fn retained_scene_from_archive<'scene>(
+        &self,
+        current: &ProjectSnapshot,
+        decision: &'scene ScopedDecision,
+        scene: &'scene AcceptedScene,
+        scene_index: usize,
+        archive: &RetainedArchive<'_>,
+    ) -> Result<RetainedScene<'scene>> {
+        if archive.witness != decision.witness
+            || archive.decision != *decision
+            || !archive.scenes.get(scene_index).is_some_and(|stored| std::ptr::eq(stored, scene))
+            || !current.decisions.decisions.contains(decision)
+            || self.snapshot()? != *current
+        {
+            return Err(invalid("retained scene differs from its exact witness/source/frame"));
+        }
+        #[cfg(test)]
+        super::locked_retained_boundary_for_test(super::LockedRetainedBoundaryForTest::WitnessRead);
+        if self.store.read_extension(&archive.witness)? != archive.bytes {
+            return Err(invalid("retained scene witness changed"));
+        }
+        if self.snapshot()? != *current {
+            return Err(invalid("retained scene snapshot changed"));
+        }
+        Ok(RetainedScene::from_verified_archive_parts(
+            current,
+            decision,
+            scene,
+            &archive.witness,
+        )?)
+    }
+
+    pub(crate) fn retained_scene<'scene>(
+        &self,
+        current: &ProjectSnapshot,
+        decision: &'scene ScopedDecision,
+        scene: &'scene AcceptedScene,
+    ) -> Result<RetainedScene<'scene>> {
         if self.snapshot()? != *current {
             return Err(invalid("retained scene snapshot changed"));
         }
@@ -57,8 +136,68 @@ impl IntentArchive {
         )?)
     }
 
+    pub(super) fn matches_locked_current(
+        &self, locked: &crate::product_store::LockedCurrent<'_>,
+        expected: &ProjectSnapshot,
+    ) -> Result<bool> {
+        Ok(locked.matches(&self.store, expected)?)
+    }
+    pub(super) fn matches_current(
+        &self, expected: &ProjectSnapshot,
+        locked: Option<&crate::product_store::LockedCurrent<'_>>,
+    ) -> Result<bool> {
+        match locked {
+            Some(locked) => self.matches_locked_current(locked, expected),
+            None => Ok(self.snapshot()? == *expected),
+        }
+    }
     pub(super) fn snapshot(&self) -> Result<ProjectSnapshot> {
         Ok(self.store.load()?)
+    }
+    pub(super) fn snapshot_with_validated_registry(
+        &self,
+    ) -> Result<(ProjectSnapshot, Option<crate::product_store::scope::ValidatedOwnedSnapshot>)> {
+        Ok(self.store.load_with_retained_snapshot()?)
+    }
+    #[cfg(test)]
+    pub(crate) fn assert_retained_snapshot_owner_move_for_test(&self, expected: &ProjectSnapshot) {
+        let expect_owned = expected.owned_scope().is_ok();
+        let check = || {
+            let (mut returned, retained) = ProductStore::assert_returned_snapshot_pair_owner_move_for_test(
+                || self.snapshot_with_validated_registry()
+            ).unwrap();
+            assert_eq!(&returned, expected);
+            assert_eq!(retained.is_some(), expect_owned);
+            if let Some(retained) = retained {
+                assert!(retained.belongs_to(&returned));
+                assert_eq!(retained.snapshot(), expected);
+                // Test-only mutation of the independent caller DTO cannot
+                // mutate the retained proof's own snapshot or authority.
+                returned.magic.push('!');
+                assert!(!retained.belongs_to(&returned));
+                assert_eq!(retained.snapshot(), expected);
+            }
+        };
+        let initial = self.store.validation_cache_stats();
+        check();
+        let cold = self.store.validation_cache_stats();
+        assert_eq!(cold, (initial.0, initial.1 + 1));
+        check();
+        let warm = self.store.validation_cache_stats();
+        assert_eq!(warm, (cold.0 + 1, cold.1));
+
+        let refused = self.store.with_verified_snapshot(|snapshot, archive| {
+            assert_eq!(snapshot, expected);
+            assert_eq!(archive.is_some(), expect_owned);
+            if let Some(archive) = archive { assert!(archive.belongs_to(snapshot)); }
+            Err::<(), _>(crate::product_store::StoreError::Conflict("retained snapshot invalidation control".into()))
+        });
+        assert!(matches!(refused, Err(crate::product_store::StoreError::Conflict(ref reason))
+            if reason == "retained snapshot invalidation control"));
+        let before_retry = self.store.validation_cache_stats();
+        check();
+        assert_eq!(self.store.validation_cache_stats(), (before_retry.0, before_retry.1 + 1));
+        eprintln!("RETAINED_SNAPSHOT_OWNER_MOVE owned={expect_owned} cold=true warm=true retry=true");
     }
     pub fn new(store: ProductStore) -> Self {
         Self { store }
@@ -142,6 +281,18 @@ impl IntentArchive {
         decode(&self.store.read_extension(digest)?, digest)
     }
     pub(super) fn load(&self, digest: &Digest) -> Result<Vec<AcceptedScene>> {
+        let snapshot = self.store.load()?;
+        self.load_for_snapshot(&snapshot, digest)
+    }
+    /// Validate an archived witness against a caller's already authenticated
+    /// immutable snapshot. Locked transition verification has loaded and
+    /// authenticated this exact basis before it enters policy callbacks, so
+    /// reloading CURRENT here would repeat the entire OwnedV2 history proof.
+    pub(super) fn load_for_snapshot(
+        &self,
+        snapshot: &ProjectSnapshot,
+        digest: &Digest,
+    ) -> Result<Vec<AcceptedScene>> {
         let Content::Scenes { scenes } = self.read(digest)? else {
             return Err(invalid("expected accepted scenes, found another object"));
         };
@@ -151,7 +302,7 @@ impl IntentArchive {
         for s in &scenes {
             s.validate()?;
         }
-        validate_rehearsal_scenes(&self.store.load()?, digest, &scenes)?;
+        validate_rehearsal_scenes(snapshot, digest, &scenes)?;
         Ok(scenes)
     }
     pub(super) fn load_mappings(
@@ -171,6 +322,12 @@ impl IntentArchive {
         }
         Ok(mappings)
     }
+}
+pub(super) struct RetainedArchive<'a> {
+    witness: Digest,
+    bytes: Vec<u8>,
+    decision: ScopedDecision,
+    scenes: &'a [AcceptedScene],
 }
 /// Link already validated, immutable scenes to the exact prospective proof
 /// recorded with their decision. The store verifies those decision births;
@@ -290,6 +447,84 @@ pub(super) fn decode(bytes: &[u8], digest: &Digest) -> Result<Content> {
     Ok(object.content)
 }
 
+/// Exact counterpart membership or the same closed business input with only
+/// the separately authenticated seed omitted. No owner clone or new authority.
+#[derive(Clone, Copy)]
+pub(super) enum OwnedPairFrame<'a> {
+    Exact(&'a ScenarioSpec),
+    ExceptSeed(&'a ScenarioSpec),
+}
+impl OwnedPairFrame<'_> {
+    fn matches(self, candidate: &ScenarioSpec) -> bool {
+        match self {
+            Self::Exact(expected) => candidate == expected,
+            Self::ExceptSeed(expected) => {
+                let ScenarioSpec {version,id,label,seed:_,session,clock_day,random_seed,inputs,validity} = expected;
+                version == &candidate.version && id == &candidate.id && label == &candidate.label
+                    && session == &candidate.session && clock_day == &candidate.clock_day
+                    && random_seed == &candidate.random_seed && inputs == &candidate.inputs
+                    && validity == &candidate.validity
+            }
+        }
+    }
+}
+pub(super) fn find_owned_pair_counterpart<'scene>(
+    scenes: &'scene [AcceptedScene], expected_program: &CapturedProgram, frame: OwnedPairFrame<'_>,
+) -> Option<&'scene AcceptedScene> {
+    let matched = scenes.iter().find(|other| &other.program == expected_program && frame.matches(&other.scenario));
+    #[cfg(test)]
+    observe_owned_pair_lookup(frame, matched.is_some());
+    matched
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OwnedPairLookupsForTest {
+    pub exact_hits:usize, pub exact_misses:usize, pub except_seed_hits:usize, pub except_seed_misses:usize,
+}
+#[cfg(test)]
+thread_local! {
+    static OWNED_PAIR_LOOKUPS: std::cell::Cell<Option<OwnedPairLookupsForTest>> = const {std::cell::Cell::new(None)};
+}
+#[cfg(test)]
+pub(crate) fn with_owned_pair_lookups_for_test<T>(run:impl FnOnce()->T)->(T,OwnedPairLookupsForTest) {
+    struct Clear;
+    impl Drop for Clear {fn drop(&mut self){OWNED_PAIR_LOOKUPS.with(|v|v.set(None));}}
+    OWNED_PAIR_LOOKUPS.with(|v|{assert!(v.get().is_none());v.set(Some(OwnedPairLookupsForTest::default()));});
+    let _clear=Clear;
+    let result=run();
+    (result,OWNED_PAIR_LOOKUPS.with(|v|v.get().unwrap()))
+}
+#[cfg(test)]
+fn observe_owned_pair_lookup(frame:OwnedPairFrame<'_>,hit:bool){
+    OWNED_PAIR_LOOKUPS.with(|v|if let Some(mut count)=v.get(){
+        match (frame,hit){
+            (OwnedPairFrame::Exact(_),true)=>count.exact_hits+=1,
+            (OwnedPairFrame::Exact(_),false)=>count.exact_misses+=1,
+            (OwnedPairFrame::ExceptSeed(_),true)=>count.except_seed_hits+=1,
+            (OwnedPairFrame::ExceptSeed(_),false)=>count.except_seed_misses+=1,
+        }
+        v.set(Some(count));
+    });
+}
+#[cfg(test)]
+pub(crate) fn owned_pair_frozen_oracle_for_test(
+    scenes:&[AcceptedScene],expected_program:&CapturedProgram,expected:&ScenarioSpec,
+)->(Option<usize>,Option<usize>){
+    let old_exact=scenes.iter().position(|other|&other.program==expected_program && &other.scenario==expected);
+    let old_except_seed=scenes.iter().position(|other|{
+        let mut frame=other.scenario.clone();
+        frame.seed=expected.seed.clone();
+        &other.program==expected_program && &frame==expected
+    });
+    let index=|matched:Option<&AcceptedScene>|matched.and_then(|scene|scenes.iter().position(|other|std::ptr::eq(other,scene)));
+    let exact=index(find_owned_pair_counterpart(scenes,expected_program,OwnedPairFrame::Exact(expected)));
+    let except_seed=index(find_owned_pair_counterpart(scenes,expected_program,OwnedPairFrame::ExceptSeed(expected)));
+    assert_eq!(exact,old_exact);
+    assert_eq!(except_seed,old_except_seed);
+    (exact,except_seed)
+}
+
 fn validate_owned_rehearsal_scenes(
     snapshot: &ProjectSnapshot,
     state: &crate::product_store::scope::OwnedScopeStateV2,
@@ -341,11 +576,12 @@ fn validate_owned_rehearsal_scenes(
                     "owned witness changed its original/initialized frame",
                 ));
             }
-            if !scenes.iter().any(|other| {
-                let mut frame = other.scenario.clone();
-                frame.seed = scene.scenario.seed.clone();
-                other.program != scene.program && frame == scene.scenario
-            }) {
+            let opposite = if &scene.program == before { after } else { before };
+            // The preceding membership guard closed the program pair. An
+            // identical before/after still cannot provide a distinct source.
+            if opposite == &scene.program
+                || find_owned_pair_counterpart(scenes, opposite, OwnedPairFrame::ExceptSeed(&scene.scenario)).is_none()
+            {
                 return Err(invalid("owned witness lacks its exact paired input frame"));
             }
         }

@@ -64,6 +64,15 @@ impl ProjectSnapshot {
 }
 
 impl ProjectSnapshot {
+    pub(super) fn owned_scope_mut(&mut self) -> Result<&mut super::OwnedScopeStateV2> {
+        self.current_scope()?;
+        match &mut self.scope {
+            ScopeEnvelope::OwnedV2(state) => Ok(state),
+            ScopeEnvelope::ScalarV1(_) => Err(compiler::error(
+                "scalar family cannot enter owned scope authority",
+            )),
+        }
+    }
     pub fn owned_scope(&self) -> Result<&super::OwnedScopeStateV2> {
         match self.current_scope()? {
             CurrentScope::OwnedV2(state) => Ok(state),
